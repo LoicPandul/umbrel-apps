@@ -50,19 +50,19 @@ function tagged(tag, words) {
 }
 
 // `amountSat` in whole satoshis, encoded with the "n" multiplier (0.1 sat).
+// Stamped with the current time unless told otherwise, as phoenixd does.
 export function fakeInvoice({
   network = 'bc',
   amountSat,
   descriptionHash,
   description,
   expirySeconds,
-  timestamp = 1_800_000_000,
+  timestamp = Math.floor(Date.now() / 1000),
+  paymentHash = true,
 }) {
   const hrp = 'ln' + network + (amountSat === undefined ? '' : String(BigInt(amountSat) * 10n) + 'n');
-  const data = [
-    ...intToWords(timestamp, 7),
-    ...tagged(1, bytesToWords(createHash('sha256').update('payment').digest())),
-  ];
+  const data = [...intToWords(timestamp, 7)];
+  if (paymentHash) data.push(...tagged(1, bytesToWords(createHash('sha256').update('payment').digest())));
   if (descriptionHash) data.push(...tagged(23, bytesToWords(Buffer.from(descriptionHash, 'hex'))));
   if (description !== undefined) data.push(...tagged(13, bytesToWords(Buffer.from(description, 'utf8'))));
   if (expirySeconds !== undefined) data.push(...tagged(6, intToWords(expirySeconds, 4)));

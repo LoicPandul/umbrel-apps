@@ -38,6 +38,7 @@ export const {
   buildMetadata,
   callbackPath,
   clientKey,
+  closeGracefully,
   createHandler,
   createHttpServer,
   decodeInvoice,

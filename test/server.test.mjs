@@ -3,11 +3,13 @@
 
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
 import { after, before, beforeEach, test } from 'node:test';
 
 import { fakeInvoice } from './helpers/fake-invoice.mjs';
 import {
   PhoenixdClient,
+  closeGracefully,
   createHttpServer,
   decodeInvoice,
   loadConfig,
@@ -79,7 +81,7 @@ const phoenixdServer = createServer((request, response) => {
 let phoenixdUrl;
 const running = [];
 
-async function start(env = {}, { password = PASSWORD, url } = {}) {
+async function start(env = {}, { password = PASSWORD, url, role } = {}) {
   const config = loadConfig({
     LNURL_IDENTIFIER: 'sats@pandul.fr',
     LNURL_PUBLIC_BASE_URL: 'https://pay.example.org',
@@ -98,17 +100,18 @@ async function start(env = {}, { password = PASSWORD, url } = {}) {
       timeoutMs: config.phoenixdTimeoutMs,
     }),
     log: (entry) => logs.push(entry),
+    role,
   });
   running.push(server);
-  return { base: await listen(server), config, logs };
+  return { base: await listen(server), config, logs, server };
 }
 
 // Sends the path exactly as written: parsing it as a URL would resolve "/../"
 // before it reaches the server.
-function get(url, { method = 'GET', headers = {} } = {}) {
+function get(url, { method = 'GET', headers = {}, localAddress } = {}) {
   const [, host, port, path] = /^http:\/\/([^:/]+):(\d+)(\/.*)$/.exec(url);
   return new Promise((resolve, reject) => {
-    const options = { host, port, path, method, headers, agent: false };
+    const options = { host, port, path, method, headers, agent: false, localAddress };
     const request = httpRequest(options, (response) => {
       let text = '';
       response.setEncoding('utf8');
@@ -538,4 +541,235 @@ test('logs carry no address, comment, invoice, URL or password', async () => {
   for (const secret of ['203.0.113.77', 'private-note', 'SecretWallet', PASSWORD, paid.json.pr, 'amount=']) {
     assert.ok(!text.includes(secret), secret);
   }
+});
+
+// --- a phoenixd that misbehaves ----------------------------------------------
+
+function answerInvoice(build) {
+  return (call, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ serialized: build(call) }));
+  };
+}
+
+test('a redirect from phoenixd is not followed', async () => {
+  const { base, logs } = await start();
+  const followed = [];
+  const elsewhere = createServer((request, response) => {
+    followed.push(request.method + ' ' + request.url);
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+  });
+  const target = await listen(elsewhere);
+  try {
+    for (const status of [301, 302, 307, 308]) {
+      phoenixd.respond = (call, response) =>
+        response.writeHead(status, { location: target + '/elsewhere' }).end();
+      await assertGenericFailure(base);
+      assert.equal(logs.at(-1).error, 'phoenixd answered HTTP ' + status);
+    }
+    assert.deepEqual(followed, []);
+  } finally {
+    elsewhere.close();
+    elsewhere.closeAllConnections();
+  }
+});
+
+test('an oversized answer from phoenixd is cut short', async () => {
+  const { base, logs } = await start({ PHOENIXD_TIMEOUT_MS: '5000' });
+
+  phoenixd.respond = answerInvoice(() => 'lnbc1' + 'q'.repeat(1024 * 1024));
+  await assertGenericFailure(base);
+  assert.equal(logs.at(-1).error, 'phoenixd sent an oversized answer');
+
+  // A body that never ends is dropped long before the time limit.
+  phoenixd.respond = (call, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.write('{"serialized":"');
+    const timer = setInterval(() => response.write('q'.repeat(16 * 1024)), 5);
+    response.on('close', () => clearInterval(timer));
+  };
+  const startedAt = Date.now();
+  await assertGenericFailure(base);
+  assert.equal(logs.at(-1).error, 'phoenixd sent an oversized answer');
+  assert.ok(Date.now() - startedAt < 2500, 'waited for the time limit');
+
+  // A short answer that carries an invoice longer than any real one.
+  phoenixd.respond = answerInvoice(() => 'lnbc1' + 'q'.repeat(5000));
+  await assertGenericFailure(base);
+  assert.match(logs.at(-1).error, /too long/);
+});
+
+test('an invoice a wallet could not pay is not handed out', async () => {
+  const { base, logs } = await start();
+  const now = Math.floor(Date.now() / 1000);
+  const invoice = (call, overrides) =>
+    fakeInvoice({ amountSat: 1, descriptionHash: call.form.descriptionHash, expirySeconds: 3600, ...overrides });
+
+  // Upper case, with a Kelvin sign where a "K" should be: it lower-cases to "k".
+  phoenixd.respond = answerInvoice((call) => {
+    const upper = invoice(call, { timestamp: now }).toUpperCase();
+    assert.ok(upper.includes('K'), 'the invoice has no K to replace');
+    return upper.replace('K', '\u212a');
+  });
+  await assertGenericFailure(base);
+  assert.match(logs.at(-1).error, /ASCII/);
+
+  phoenixd.respond = answerInvoice((call) => invoice(call, { timestamp: now, paymentHash: false }));
+  await assertGenericFailure(base);
+  assert.match(logs.at(-1).error, /payment hash/);
+
+  // Already expired, then ten seconds from expiring.
+  for (const timestamp of [now - 7200, now - 3590]) {
+    phoenixd.respond = answerInvoice((call) => invoice(call, { timestamp }));
+    await assertGenericFailure(base);
+    assert.match(logs.at(-1).error, /expire/);
+  }
+
+  phoenixd.respond = answerInvoice((call) => invoice(call, { timestamp: now }));
+  assert.equal((await get(base + '/lnurlp/sats/callback?amount=1000')).status, 200);
+});
+
+test('invisible and text-reordering characters never reach phoenixd', async () => {
+  const { base } = await start();
+  const hidden = ['\u202e', '\u202c', '\u2066', '\u2069', '\u200b', '\u2028', '\u2029', '\ufeff', '\u061c', '\u{e0041}\u{e0042}'];
+  const comment = 'a' + hidden.map((characters, index) => characters + String.fromCharCode(98 + index)).join('');
+  const response = await get(base + '/lnurlp/sats/callback?amount=1000&comment=' + encodeURIComponent(comment));
+  assert.equal(response.status, 200);
+  assert.equal(phoenixd.calls[0].form.externalId, 'a b c d e f g h i j k');
+
+  // Joiners that scripts and emoji sequences need are kept.
+  const kept = 'merci 👨\u200d👩\u200d👧 می\u200cخواهم';
+  await get(base + '/lnurlp/sats/callback?amount=1000&comment=' + encodeURIComponent(kept));
+  assert.equal(phoenixd.calls[1].form.externalId, kept);
+
+  // So are the tags that spell a flag, right after the black flag emoji.
+  const scotland = String.fromCodePoint(0x1f3f4, 0xe0067, 0xe0062, 0xe0073, 0xe0063, 0xe0074, 0xe007f);
+  await get(base + '/lnurlp/sats/callback?amount=1000&comment=' + encodeURIComponent('alba ' + scotland));
+  assert.equal(phoenixd.calls[2].form.externalId, 'alba ' + scotland);
+  // An unfinished one is no flag: its tags go.
+  const unfinished = String.fromCodePoint(0x1f3f4, 0xe0067, 0xe0062);
+  await get(base + '/lnurlp/sats/callback?amount=1000&comment=' + encodeURIComponent(unfinished + 'x'));
+  assert.equal(phoenixd.calls[3].form.externalId, String.fromCodePoint(0x1f3f4) + ' x');
+});
+
+test('a refusal for being busy leaves the shared budget alone', async () => {
+  const { base } = await start({
+    CLIENT_IP_HEADER: 'cf-connecting-ip',
+    MAX_PENDING_INVOICES: '1',
+    PHOENIXD_TIMEOUT_MS: '2000',
+    INVOICE_RATE_GLOBAL_BURST: '2',
+    INVOICE_RATE_GLOBAL_PER_MINUTE: '1',
+  });
+  const from = (address) => ({ headers: { 'cf-connecting-ip': address } });
+  let release;
+  phoenixd.respond = (call, response) => {
+    release = () => answerInvoice((held) => fakeInvoice({ amountSat: 1, descriptionHash: held.form.descriptionHash }))(call, response);
+  };
+  const url = base + '/lnurlp/sats/callback?amount=1000';
+  const first = get(url, from('198.51.100.1'));
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+  for (let i = 2; i <= 6; i++) {
+    assert.equal((await get(url, from('198.51.100.' + i))).status, 503);
+  }
+  release();
+  assert.equal((await first).status, 200);
+  // One of the two shared tokens is left for the next payer.
+  phoenixd.respond = null;
+  assert.equal((await get(url, from('198.51.100.7'))).status, 200);
+  assert.equal(phoenixd.calls.length, 2);
+});
+
+// --- who may connect -----------------------------------------------------------
+
+test('only the allowed peer is answered', async () => {
+  const { base, logs } = await start({ ALLOWED_PEER: '127.0.0.2' });
+  const url = base + '/lnurlp/sats/callback?amount=1000';
+  // This test connects from 127.0.0.1 unless told otherwise.
+  await assert.rejects(get(url), /ECONNRESET|socket hang up/);
+  await assert.rejects(get(base + '/.well-known/lnurlp/sats'), /ECONNRESET|socket hang up/);
+  assert.equal(phoenixd.calls.length, 0);
+
+  assert.equal((await get(url, { localAddress: '127.0.0.2' })).status, 200);
+  assert.equal(phoenixd.calls.length, 1);
+  // Reported once, not once per connection.
+  assert.deepEqual(
+    logs.filter((entry) => entry.event === 'peer-refused'),
+    [{ event: 'peer-refused', peer: '127.0.0.1' }],
+  );
+});
+
+test('other peers cannot use up the connections of the allowed one', async () => {
+  const { base } = await start({ ALLOWED_PEER: '127.0.0.2' });
+  const port = Number(new URL(base).port);
+  // More idle connections than the server accepts at once.
+  const sockets = [];
+  await Promise.all(
+    Array.from({ length: 300 }, () =>
+      new Promise((resolve) => {
+        const socket = connect({ port, host: '127.0.0.1' });
+        sockets.push(socket);
+        socket.on('connect', resolve);
+        socket.on('error', resolve);
+      }),
+    ),
+  );
+  try {
+    const served = await get(base + '/.well-known/lnurlp/sats', { localAddress: '127.0.0.2' });
+    assert.equal(served.status, 200);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+  }
+});
+
+test('the status listener shows the pay request and creates no invoice', async () => {
+  const { base } = await start({ ALLOWED_PEER: '127.0.0.2' }, { role: 'status' });
+  // Open to any peer: it serves a public, constant answer.
+  const lookup = await get(base + '/.well-known/lnurlp/sats');
+  assert.equal(lookup.status, 200);
+  assert.equal(lookup.json.callback, 'https://pay.example.org/lnurlp/sats/callback');
+
+  for (const [method, status] of [['GET', 404], ['HEAD', 404], ['POST', 405]]) {
+    const response = await get(base + '/lnurlp/sats/callback?amount=1000', { method });
+    assert.equal(response.status, status, method);
+  }
+  assert.equal(phoenixd.calls.length, 0);
+});
+
+// --- stopping ------------------------------------------------------------------
+
+test('stopping does not wait for idle or stalled connections', async () => {
+  const { base, server } = await start();
+  const port = Number(new URL(base).port);
+  // One connection kept alive after an answer, one that never ends its headers.
+  const keptAlive = connect({ port, host: '127.0.0.1' });
+  keptAlive.write('GET /.well-known/lnurlp/sats HTTP/1.1\r\nhost: test\r\n\r\n');
+  await new Promise((resolve) => keptAlive.once('data', resolve));
+  const stalled = connect({ port, host: '127.0.0.1' });
+  stalled.write('GET / HTTP/1.1\r\nhost: test\r\n');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  try {
+    const startedAt = Date.now();
+    await closeGracefully([server], 300);
+    assert.ok(Date.now() - startedAt < 2000, 'took ' + (Date.now() - startedAt) + ' ms');
+    assert.equal(server.listening, false);
+  } finally {
+    keptAlive.destroy();
+    stalled.destroy();
+  }
+});
+
+test('a request in flight is answered before the server stops', async () => {
+  const { base, server } = await start({ PHOENIXD_TIMEOUT_MS: '3000' });
+  let release;
+  phoenixd.respond = (call, response) => {
+    release = () => answerInvoice((held) => fakeInvoice({ amountSat: 1, descriptionHash: held.form.descriptionHash }))(call, response);
+  };
+  const pending = get(base + '/lnurlp/sats/callback?amount=1000');
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 5));
+  const closed = closeGracefully([server], 3000);
+  release();
+  assert.equal((await pending).status, 200);
+  const startedAt = Date.now();
+  await closed;
+  assert.ok(Date.now() - startedAt < 1500, 'waited for the grace period');
 });

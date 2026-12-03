@@ -31,6 +31,11 @@ const TAG_DESCRIPTION_HASH = 23;
 
 const DEFAULT_INVOICE_EXPIRY_SECONDS = 3600;
 
+// Far above any real invoice (a few hundred characters): bounds the decoding.
+const MAX_INVOICE_LENGTH = 4096;
+// An invoice with less time left than this is of no use to the payer.
+const MIN_INVOICE_SECONDS_LEFT = 60;
+
 // Millisatoshis per unit of each amount multiplier, as [numerator, denominator].
 const AMOUNT_MULTIPLIERS = {
   '': [100_000_000_000n, 1n],
@@ -99,6 +104,9 @@ function parseHrp(hrp) {
 
 export function decodeInvoice(invoice) {
   if (typeof invoice !== 'string') throw new Error('invoice must be a string');
+  if (invoice.length > MAX_INVOICE_LENGTH) throw new Error('invoice too long');
+  // Some non-ASCII characters lower-case to ASCII letters: refuse them all.
+  if (!/^[\x21-\x7e]*$/.test(invoice)) throw new Error('invoice is not printable ASCII');
   const lower = invoice.toLowerCase();
   if (invoice !== lower && invoice !== invoice.toUpperCase()) {
     throw new Error('mixed-case invoice');
@@ -159,17 +167,25 @@ export function sha256Hex(text) {
 }
 
 // Throws unless `invoice` is what an LNURL-pay wallet expects for this
-// request: right network, exact amount, description hash of the metadata.
-export function assertInvoiceMatches(invoice, { networks, amountMsat, metadata }) {
+// request: right network, exact amount, description hash of the metadata, a
+// payment hash, and, when `nowSeconds` is given, enough time left to pay it.
+export function assertInvoiceMatches(invoice, { networks, amountMsat, metadata, nowSeconds }) {
   const decoded = decodeInvoice(invoice);
   if (!networks.includes(decoded.network)) {
-    throw new Error('unexpected invoice network "' + decoded.network + '"');
+    throw new Error('unexpected invoice network "' + decoded.network.slice(0, 16) + '"');
   }
   if (decoded.amountMsat !== BigInt(amountMsat)) {
     throw new Error('invoice amount differs from the requested amount');
   }
   if (decoded.descriptionHash !== sha256Hex(metadata)) {
     throw new Error('invoice description hash differs from the metadata hash');
+  }
+  if (decoded.paymentHash === null) throw new Error('invoice has no payment hash');
+  if (
+    nowSeconds !== undefined &&
+    decoded.timestamp + decoded.expirySeconds < nowSeconds + MIN_INVOICE_SECONDS_LEFT
+  ) {
+    throw new Error('invoice has expired or is about to expire');
   }
   return decoded;
 }
@@ -278,6 +294,14 @@ export function clientKey(address) {
     return groups.slice(0, 3).join(':') + ':' + groups[3].slice(0, 2) + '00::/56';
   }
   return 'unknown';
+}
+
+// The address of a TCP peer, with an IPv4 address written as IPv4 even when
+// the socket reports it mapped into IPv6.
+export function peerAddress(address) {
+  if (typeof address !== 'string') return '';
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  return (mapped ? mapped[1] : address).toLowerCase();
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +455,14 @@ function parsePublicBaseUrl(raw) {
   return url.origin;
 }
 
+function envAddress(env, name, fallback) {
+  const value = envText(env, name, fallback);
+  if (value && !isIPv4(value) && !isIPv6(value)) {
+    throw new ConfigError(name + ' must be an IP address');
+  }
+  return value;
+}
+
 function envRate(env, prefix, defaults) {
   const range = { min: 1, max: 100_000 };
   const capacity = envInteger(env, prefix + '_BURST', defaults.burst, range);
@@ -461,6 +493,10 @@ export function loadConfig(env = process.env) {
     throw new ConfigError('CLIENT_IP_HEADER is not a header name');
   }
 
+  const port = envInteger(env, 'PORT', 8080, { min: 1, max: 65_535 });
+  const statusPort = envInteger(env, 'STATUS_PORT', null, { min: 1, max: 65_535 });
+  if (statusPort === port) throw new ConfigError('STATUS_PORT must differ from PORT');
+
   const metadata = buildMetadata({ identifier, description });
   return {
     identifier,
@@ -470,9 +506,11 @@ export function loadConfig(env = process.env) {
     metadataHash: sha256Hex(metadata),
     minSendableMsat: BigInt(minSendableSat) * MSAT_PER_SAT,
     maxSendableMsat: BigInt(maxSendableSat) * MSAT_PER_SAT,
-    commentAllowed: envInteger(env, 'LNURL_COMMENT_ALLOWED', 255, { min: 0, max: 1000 }),
+    // No more than MAX_URL_LENGTH can carry, whatever the characters.
+    commentAllowed: envInteger(env, 'LNURL_COMMENT_ALLOWED', 255, { min: 0, max: 255 }),
     invoiceExpirySeconds: envInteger(env, 'LNURL_INVOICE_EXPIRY_SECONDS', 3600, {
-      min: 60,
+      // Long enough to be handed out and still leave the payer some time.
+      min: 2 * MIN_INVOICE_SECONDS_LEFT,
       max: 86_400,
     }),
 
@@ -484,12 +522,18 @@ export function loadConfig(env = process.env) {
     phoenixdTimeoutMs: envInteger(env, 'PHOENIXD_TIMEOUT_MS', 10_000, { min: 100, max: 60_000 }),
     maxPendingInvoices: envInteger(env, 'MAX_PENDING_INVOICES', 4, { min: 1, max: 100 }),
 
-    port: envInteger(env, 'PORT', 8080, { min: 1, max: 65_535 }),
-    bindAddress: envText(env, 'BIND_ADDRESS', '0.0.0.0'),
+    port,
+    bindAddress: envAddress(env, 'BIND_ADDRESS', '0.0.0.0'),
+    // The only address allowed to connect to that port: the proxy in front.
+    // Empty: anyone who can reach the port.
+    allowedPeer: peerAddress(envAddress(env, 'ALLOWED_PEER', '')),
+    // A second port that answers the pay request and never creates an
+    // invoice, for whoever may look at the app but must not use it.
+    statusPort,
+    statusBindAddress: envAddress(env, 'STATUS_BIND_ADDRESS', '0.0.0.0'),
     // Header that carries the payer's address when requests come through a
-    // proxy. Empty: use the address of the TCP connection. Nothing proves
-    // who set the header, so the per-client limits are a courtesy to honest
-    // payers; the shared limits are what protects phoenixd.
+    // proxy. Empty: use the address of the TCP connection. It is only as
+    // trustworthy as the peers allowed to connect.
     clientIpHeader,
 
     invoiceRate: {
@@ -510,6 +554,25 @@ export function loadConfig(env = process.env) {
 
 export class PhoenixdError extends Error {}
 
+// The answers this server reads are a few hundred bytes long.
+const MAX_PHOENIXD_ANSWER_BYTES = 64 * 1024;
+
+// Reads a response body as text, giving up as soon as it grows past `limit`.
+async function readBounded(response, limit) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new PhoenixdError('phoenixd sent an oversized answer');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > limit) throw new PhoenixdError('phoenixd sent an oversized answer');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
 export class PhoenixdClient {
   constructor({ baseUrl, password, timeoutMs = 10_000, fetchImpl = fetch }) {
     this.baseUrl = baseUrl;
@@ -521,20 +584,32 @@ export class PhoenixdClient {
 
   async request(method, path, form) {
     const headers = { authorization: this.authorization, accept: 'application/json' };
-    const init = { method, headers, signal: AbortSignal.timeout(this.timeoutMs) };
+    // A redirect is never followed: phoenixd has no reason to send this
+    // server, or the payer's comment, anywhere else.
+    const init = {
+      method,
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(this.timeoutMs),
+    };
     if (form) {
       headers['content-type'] = 'application/x-www-form-urlencoded';
       init.body = new URLSearchParams(form).toString();
     }
 
+    // Never forward the cause of a failure: it may quote the request.
+    const failure = (error) =>
+      error instanceof PhoenixdError
+        ? error
+        : new PhoenixdError(
+            error?.name === 'TimeoutError' ? 'phoenixd did not answer in time' : 'phoenixd is unreachable',
+          );
+
     let response;
     try {
       response = await this.fetch(this.baseUrl + path, init);
     } catch (error) {
-      // Never forward the cause: it may quote the request.
-      throw new PhoenixdError(
-        error?.name === 'TimeoutError' ? 'phoenixd did not answer in time' : 'phoenixd is unreachable',
-      );
+      throw failure(error);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -544,8 +619,14 @@ export class PhoenixdClient {
           : 'phoenixd answered HTTP ' + response.status,
       );
     }
+    let text;
     try {
-      return await response.json();
+      text = await readBounded(response, MAX_PHOENIXD_ANSWER_BYTES);
+    } catch (error) {
+      throw failure(error);
+    }
+    try {
+      return JSON.parse(text);
     } catch {
       throw new PhoenixdError('phoenixd sent an unreadable answer');
     }
@@ -573,7 +654,7 @@ export class PhoenixdClient {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP layer: two GET routes, rate limited, nothing sensitive in the logs.
+// HTTP layer: two GET routes, rate limited, no payer data in the logs.
 // ---------------------------------------------------------------------------
 
 // A comment of 255 four-byte characters is 3060 characters once
@@ -588,14 +669,29 @@ const BASE_HEADERS = {
   'x-content-type-options': 'nosniff',
 };
 
-// Control characters would garble the terminal of whoever reads the comment.
+// Control characters would garble the terminal of whoever reads the comment,
+// and invisible or text-reordering ones would let it show something other
+// than what it says. Kept: the two joiners that scripts and emoji need, and
+// the tags that spell a flag right after the black flag emoji.
+const EMOJI_FLAG = '\\u{1f3f4}[\\u{e0030}-\\u{e0039}\\u{e0061}-\\u{e007a}]{1,6}\\u{e007f}';
+const UNSEEN = '(?:(?![\\u200c\\u200d])[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])+';
+const COMMENT_FILTER = new RegExp('(' + EMOJI_FLAG + ')|' + UNSEEN, 'gu');
+
 function cleanComment(comment) {
-  return comment.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  return comment.replace(COMMENT_FILTER, (match, flag) => flag ?? ' ').trim();
 }
 
-export function createHandler({ config, phoenixd, log = () => {}, clock = Date.now }) {
+// `invoices: false` leaves out the callback: the handler then serves the pay
+// request alone and never calls phoenixd.
+export function createHandler({
+  config,
+  phoenixd,
+  log = () => {},
+  clock = Date.now,
+  invoices = true,
+}) {
   const lookupRoute = lookupPath(config);
-  const callbackRoute = callbackPath(config);
+  const callbackRoute = invoices ? callbackPath(config) : null;
   const lookupLimiter = new RateLimiter({ ...config.lookupRate, clock });
   const invoiceLimiter = new RateLimiter({ ...config.invoiceRate, clock });
   const lookupBody = payRequest(config);
@@ -642,15 +738,16 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
     entry.comment = comment !== '';
 
     // Only a request that will reach phoenixd spends the shared budget:
-    // malformed ones must not be able to use it up.
-    const globalLimit = invoiceLimiter.checkGlobal(client);
-    if (!globalLimit.allowed) return refuse(request, response, globalLimit);
-
+    // neither malformed ones nor those turned away for being too many at
+    // once must be able to use it up.
     if (pendingInvoices >= config.maxPendingInvoices) {
       return send(request, response, 503, errorBody('Busy, try again in a moment'), {
         'retry-after': '2',
       });
     }
+    const globalLimit = invoiceLimiter.checkGlobal(client);
+    if (!globalLimit.allowed) return refuse(request, response, globalLimit);
+
     pendingInvoices += 1;
     try {
       const invoice = await phoenixd.createInvoice({
@@ -666,6 +763,7 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
         networks: config.invoiceNetworks,
         amountMsat: query.amountMsat,
         metadata: config.metadata,
+        nowSeconds: clock() / 1000,
       });
       return send(request, response, 200, { pr: invoice, routes: [] });
     } catch (error) {
@@ -724,22 +822,67 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
   };
 }
 
-export function createHttpServer(options) {
+const PEER_REFUSED_REPORT_INTERVAL_MS = 60_000;
+
+// Two roles. "lnurl" is the server wallets talk to, through the proxy in
+// front of it: both routes, and only for the allowed peer when one is set.
+// "status" answers the pay request to anyone and never creates an invoice.
+export function createHttpServer({ role = 'lnurl', ...options }) {
+  const { config, log = () => {}, clock = Date.now } = options;
+  const serving = role === 'lnurl';
   const server = createServer(
     {
       // No route reads a body or needs large headers.
       maxHeaderSize: 8192,
       headersTimeout: 10_000,
       requestTimeout: 15_000,
+      connectionsCheckingInterval: 5_000,
       // Longer than the 90 s a tunnel connector keeps its idle connections,
       // so that it never reuses one this server has just closed.
-      keepAliveTimeout: 95_000,
+      keepAliveTimeout: serving ? 95_000 : 5_000,
     },
-    createHandler(options),
+    createHandler({ ...options, invoices: serving }),
   );
-  server.maxConnections = 256;
+  server.maxConnections = serving ? 256 : 64;
   server.maxRequestsPerSocket = 100;
+
+  if (serving && config.allowedPeer) {
+    let lastReport = -Infinity;
+    server.on('connection', (socket) => {
+      const peer = peerAddress(socket.remoteAddress);
+      if (peer === config.allowedPeer) return;
+      // Dropped before a byte is read, so that it holds no connection slot.
+      socket.destroy();
+      const now = clock();
+      if (now - lastReport >= PEER_REFUSED_REPORT_INTERVAL_MS) {
+        lastReport = now;
+        log({ event: 'peer-refused', peer });
+      }
+    });
+  }
   return server;
+}
+
+// Stops the servers: requests in flight are answered, idle connections are
+// closed at once, and whatever is left after `graceMs` is cut.
+export function closeGracefully(servers, graceMs) {
+  return Promise.all(
+    servers.map(
+      (server) =>
+        new Promise((resolve) => {
+          // A connection that was busy when closing started becomes idle
+          // later: keep sweeping.
+          const sweep = setInterval(() => server.closeIdleConnections(), 100);
+          const cut = setTimeout(() => server.closeAllConnections(), graceMs);
+          server.close(() => {
+            clearInterval(sweep);
+            clearTimeout(cut);
+            resolve();
+          });
+          server.closeIdleConnections();
+        }),
+    ),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +890,9 @@ export function createHttpServer(options) {
 // ---------------------------------------------------------------------------
 
 const PHOENIXD_PROBE_INTERVAL_MS = 15_000;
+// Longer than a call to phoenixd may last, shorter than the time the
+// container is given to stop.
+const STOP_GRACE_MS = 11_000;
 
 function logLine(entry) {
   console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
@@ -806,25 +952,54 @@ function main() {
     password: config.phoenixdPassword,
     timeoutMs: config.phoenixdTimeoutMs,
   });
-  const server = createHttpServer({ config, phoenixd, log: logLine });
+  const listeners = [
+    {
+      role: 'lnurl',
+      port: config.port,
+      address: config.bindAddress,
+      server: createHttpServer({ config, phoenixd, log: logLine }),
+    },
+  ];
+  if (config.statusPort !== null) {
+    listeners.push({
+      role: 'status',
+      port: config.statusPort,
+      address: config.statusBindAddress,
+      server: createHttpServer({ config, log: logLine, role: 'status' }),
+    });
+  }
   const stopping = new AbortController();
 
-  server.listen(config.port, config.bindAddress, () => {
-    logLine({
-      event: 'listening',
-      port: config.port,
-      identifier: config.identifier,
-      callback: payRequest(config).callback,
-      chain: config.chain,
+  for (const { role, port, address, server } of listeners) {
+    // An address that is not there yet, or a port already taken: say so and
+    // leave, the container is started again.
+    server.on('error', (error) => {
+      console.error('Cannot listen on ' + address + ':' + port + ' (' + error.code + ')');
+      process.exit(1);
     });
-  });
+    server.listen(port, address, () => {
+      logLine({
+        event: 'listening',
+        role,
+        port,
+        identifier: config.identifier,
+        callback: payRequest(config).callback,
+        chain: config.chain,
+      });
+    });
+  }
   reportPhoenixd({ config, phoenixd, signal: stopping.signal });
 
+  let stopped = false;
   for (const signalName of ['SIGTERM', 'SIGINT']) {
     process.on(signalName, () => {
+      if (stopped) return;
+      stopped = true;
       stopping.abort();
-      server.close(() => process.exit(0));
-      server.closeIdleConnections();
+      closeGracefully(
+        listeners.map(({ server }) => server),
+        STOP_GRACE_MS,
+      ).then(() => process.exit(0));
     });
   }
 }

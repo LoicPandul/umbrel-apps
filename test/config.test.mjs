@@ -116,6 +116,43 @@ test('other values are validated', () => {
   assert.match(errorOf({ INVOICE_RATE_PER_CLIENT_BURST: '0' }), /INVOICE_RATE_PER_CLIENT_BURST/);
 });
 
+test('who may connect, and where the server listens', () => {
+  const defaults = loadConfig(base);
+  assert.equal(defaults.bindAddress, '0.0.0.0');
+  assert.equal(defaults.allowedPeer, '');
+  assert.equal(defaults.statusPort, null);
+
+  const config = loadConfig({
+    ...base,
+    BIND_ADDRESS: '10.0.0.3',
+    ALLOWED_PEER: '::ffff:10.0.0.2',
+    STATUS_PORT: '8081',
+  });
+  assert.equal(config.bindAddress, '10.0.0.3');
+  assert.equal(config.allowedPeer, '10.0.0.2');
+  assert.equal(config.statusPort, 8081);
+  assert.equal(config.statusBindAddress, '0.0.0.0');
+
+  assert.match(errorOf({ BIND_ADDRESS: 'localhost' }), /BIND_ADDRESS/);
+  assert.match(errorOf({ STATUS_BIND_ADDRESS: 'lnurl' }), /STATUS_BIND_ADDRESS/);
+  assert.match(errorOf({ ALLOWED_PEER: 'tunnel' }), /ALLOWED_PEER/);
+  assert.match(errorOf({ ALLOWED_PEER: '10.0.0.2, 10.0.0.4' }), /ALLOWED_PEER/);
+  // The two listeners cannot share a port.
+  assert.match(errorOf({ STATUS_PORT: '8080' }), /STATUS_PORT/);
+});
+
+test('the comment length stays within what a request URL can carry', () => {
+  assert.equal(loadConfig({ ...base, LNURL_COMMENT_ALLOWED: '255' }).commentAllowed, 255);
+  assert.match(errorOf({ LNURL_COMMENT_ALLOWED: '256' }), /LNURL_COMMENT_ALLOWED/);
+  assert.match(errorOf({ LNURL_COMMENT_ALLOWED: '1000' }), /LNURL_COMMENT_ALLOWED/);
+});
+
+test('an invoice lifetime too short to be handed out is refused at start', () => {
+  // The server keeps back any invoice with less than a minute left.
+  assert.match(errorOf({ LNURL_INVOICE_EXPIRY_SECONDS: '60' }), /LNURL_INVOICE_EXPIRY_SECONDS/);
+  assert.equal(loadConfig({ ...base, LNURL_INVOICE_EXPIRY_SECONDS: '120' }).invoiceExpirySeconds, 120);
+});
+
 test('an error never quotes the password', () => {
   const message = errorOf({ PHOENIXD_PASSWORD: 'hunter2-secret', PORT: 'abc' });
   assert.doesNotMatch(message, /hunter2/);

@@ -40,6 +40,7 @@ test('defaults', () => {
   ]);
   assert.equal(config.metadataHash, sha256Hex(config.metadata));
   assert.deepEqual(config.invoiceRate.perClient, { capacity: 10, refillPerSecond: 0.1 });
+  assert.deepEqual(config.invoiceRate.global, { capacity: 60, refillPerSecond: 1 });
 });
 
 test('overrides', () => {

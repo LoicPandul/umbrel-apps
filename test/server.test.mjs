@@ -278,21 +278,40 @@ test('every other path is a 404', async () => {
   assert.equal(phoenixd.calls.length, 0);
 });
 
-test('only GET and HEAD are accepted', async () => {
+test('the callback accepts GET only, the other paths GET and HEAD', async () => {
   const { base } = await start();
-  for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+  for (const method of ['HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
     const response = await get(base + '/lnurlp/sats/callback?amount=1000', { method });
     assert.equal(response.status, 405, method);
-    assert.equal(response.headers.allow, 'GET, HEAD', method);
+    assert.equal(response.headers.allow, 'GET', method);
+  }
+  for (const method of ['POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS']) {
+    for (const path of ['/.well-known/lnurlp/sats', '/nowhere']) {
+      const response = await get(base + path, { method });
+      assert.equal(response.status, 405, method + ' ' + path);
+      assert.equal(response.headers.allow, 'GET, HEAD', method + ' ' + path);
+    }
   }
   assert.equal(phoenixd.calls.length, 0);
 });
 
 test('an oversized URL is refused', async () => {
   const { base } = await start();
-  const response = await get(base + '/lnurlp/sats/callback?amount=1000&x=' + 'a'.repeat(3000));
+  const response = await get(base + '/lnurlp/sats/callback?amount=1000&x=' + 'a'.repeat(5000));
   assert.equal(response.status, 414);
   assert.equal(phoenixd.calls.length, 0);
+});
+
+test('a comment of the advertised length fits in the URL, whatever its characters', async () => {
+  const { base, config } = await start();
+  for (const character of ['a', 'é', '語', '🙏']) {
+    const comment = character.repeat(config.commentAllowed);
+    const response = await get(
+      base + '/lnurlp/sats/callback?amount=1000&comment=' + encodeURIComponent(comment),
+    );
+    assert.equal(response.status, 200, character);
+    assert.equal(phoenixd.calls.at(-1).form.externalId, comment, character);
+  }
 });
 
 // --- failures of phoenixd never leak ----------------------------------------
@@ -410,9 +429,10 @@ test('the proxy header separates clients only when it is configured', async () =
   assert.equal((await get(url, from('203.0.113.1'))).status, 200);
   assert.equal((await get(url, from('203.0.113.1'))).status, 429);
   assert.equal((await get(url, from('203.0.113.2'))).status, 200);
-  // Two addresses of the same IPv6 /64 are one client.
-  assert.equal((await get(url, from('2001:db8:0:1::1'))).status, 200);
-  assert.equal((await get(url, from('2001:db8:0:1::2'))).status, 429);
+  // Two addresses of the same IPv6 /56 are one client, even in different /64.
+  assert.equal((await get(url, from('2001:db8:0:100::1'))).status, 200);
+  assert.equal((await get(url, from('2001:db8:0:1ff::2'))).status, 429);
+  assert.equal((await get(url, from('2001:db8:0:200::1'))).status, 200);
 
   const direct = await start(limits);
   const directUrl = direct.base + '/lnurlp/sats/callback?amount=1000';
@@ -433,6 +453,30 @@ test('the global budget caps all clients together', async () => {
   const refused = await get(url, { headers: { 'cf-connecting-ip': '198.51.100.99' } });
   assert.equal(refused.status, 429);
   assert.equal(phoenixd.calls.length, 3);
+});
+
+test('requests that cannot become an invoice leave the global budget alone', async () => {
+  const { base } = await start({
+    CLIENT_IP_HEADER: 'cf-connecting-ip',
+    INVOICE_RATE_GLOBAL_BURST: '2',
+    INVOICE_RATE_GLOBAL_PER_MINUTE: '1',
+  });
+  const from = (address) => ({ headers: { 'cf-connecting-ip': address } });
+  // Many clients, each sending requests the server refuses on its own.
+  for (let i = 1; i <= 20; i++) {
+    const address = '198.51.100.' + i;
+    assert.equal((await get(base + '/lnurlp/sats/callback?amount=abc', from(address))).status, 400);
+    assert.equal((await get(base + '/lnurlp/sats/callback', from(address))).status, 400);
+    assert.equal(
+      (await get(base + '/lnurlp/sats/callback?amount=1000', { ...from(address), method: 'HEAD' })).status,
+      405,
+    );
+  }
+  assert.equal(phoenixd.calls.length, 0);
+  // A payer still gets an invoice.
+  const paid = await get(base + '/lnurlp/sats/callback?amount=21000', from('203.0.113.50'));
+  assert.equal(paid.status, 200);
+  assert.equal(phoenixd.calls.length, 1);
 });
 
 test('too many invoices at once get a 503 instead of queueing', async () => {

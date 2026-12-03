@@ -203,7 +203,8 @@ export class TokenBucket {
 }
 
 // One bucket per client key plus one bucket shared by everyone. A request
-// passes only if both have a token.
+// passes only if both have a token. The two can be taken apart, so that a
+// request is charged to the shared bucket only once it is known to be valid.
 export class RateLimiter {
   constructor({ perClient, global, maxClients = 10_000, clock = Date.now }) {
     this.perClient = perClient;
@@ -213,7 +214,8 @@ export class RateLimiter {
     this.global = new TokenBucket({ ...global, now: clock() });
   }
 
-  check(key) {
+  // Takes a token from the client's own bucket.
+  checkClient(key) {
     const now = this.clock();
     let bucket = this.clients.get(key);
     if (bucket) {
@@ -230,12 +232,24 @@ export class RateLimiter {
     if (!bucket.take(now)) {
       return { allowed: false, scope: 'client', retryAfter: bucket.retryAfter() };
     }
-    if (!this.global.take(now)) {
+    return { allowed: true };
+  }
+
+  // Takes a token from the shared bucket, for a client that already passed
+  // checkClient.
+  checkGlobal(key) {
+    if (!this.global.take(this.clock())) {
       // Give the client token back: the refusal is not this client's doing.
-      bucket.tokens = Math.min(bucket.capacity, bucket.tokens + 1);
+      const bucket = this.clients.get(key);
+      if (bucket) bucket.tokens = Math.min(bucket.capacity, bucket.tokens + 1);
       return { allowed: false, scope: 'global', retryAfter: this.global.retryAfter() };
     }
     return { allowed: true };
+  }
+
+  check(key) {
+    const client = this.checkClient(key);
+    return client.allowed ? this.checkGlobal(key) : client;
   }
 }
 
@@ -249,8 +263,8 @@ function expandIPv6(address) {
   return groups.map((group) => group.padStart(4, '0').toLowerCase());
 }
 
-// Rate-limit key for an address: the address itself for IPv4, the /64 prefix
-// for IPv6 (one subscriber usually owns a whole /64).
+// Rate-limit key for an address: the address itself for IPv4, the /56 prefix
+// for IPv6 (providers commonly hand a whole /56 to one subscriber).
 export function clientKey(address) {
   if (typeof address !== 'string') return 'unknown';
   let candidate = address.trim();
@@ -260,7 +274,8 @@ export function clientKey(address) {
   if (isIPv6(candidate)) {
     const zoneless = candidate.split('%')[0];
     if (zoneless.includes('.')) return zoneless.toLowerCase();
-    return expandIPv6(zoneless).slice(0, 4).join(':') + '::/64';
+    const groups = expandIPv6(zoneless);
+    return groups.slice(0, 3).join(':') + ':' + groups[3].slice(0, 2) + '00::/56';
   }
   return 'unknown';
 }
@@ -471,13 +486,15 @@ export function loadConfig(env = process.env) {
 
     port: envInteger(env, 'PORT', 8080, { min: 1, max: 65_535 }),
     bindAddress: envText(env, 'BIND_ADDRESS', '0.0.0.0'),
-    // Header that carries the payer's address when a trusted proxy is the
-    // only way in. Empty: use the address of the TCP connection.
+    // Header that carries the payer's address when requests come through a
+    // proxy. Empty: use the address of the TCP connection. Nothing proves
+    // who set the header, so the per-client limits are a courtesy to honest
+    // payers; the shared limits are what protects phoenixd.
     clientIpHeader,
 
     invoiceRate: {
       perClient: envRate(env, 'INVOICE_RATE_PER_CLIENT', { burst: 10, perMinute: 6 }),
-      global: envRate(env, 'INVOICE_RATE_GLOBAL', { burst: 30, perMinute: 20 }),
+      global: envRate(env, 'INVOICE_RATE_GLOBAL', { burst: 60, perMinute: 60 }),
     },
     lookupRate: {
       perClient: envRate(env, 'LOOKUP_RATE_PER_CLIENT', { burst: 30, perMinute: 30 }),
@@ -559,7 +576,9 @@ export class PhoenixdClient {
 // HTTP layer: two GET routes, rate limited, nothing sensitive in the logs.
 // ---------------------------------------------------------------------------
 
-const MAX_URL_LENGTH = 2048;
+// A comment of 255 four-byte characters is 3060 characters once
+// percent-encoded; the whole request line stays under maxHeaderSize.
+const MAX_URL_LENGTH = 4096;
 
 const BASE_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
@@ -605,8 +624,9 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
   }
 
   async function callback(request, response, params, entry) {
-    const limit = invoiceLimiter.check(clientOf(request));
-    if (!limit.allowed) return refuse(request, response, limit);
+    const client = clientOf(request);
+    const clientLimit = invoiceLimiter.checkClient(client);
+    if (!clientLimit.allowed) return refuse(request, response, clientLimit);
 
     let query;
     try {
@@ -620,6 +640,11 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
     const comment = query.comment === null ? '' : cleanComment(query.comment);
     entry.amountSat = Number(query.amountSat);
     entry.comment = comment !== '';
+
+    // Only a request that will reach phoenixd spends the shared budget:
+    // malformed ones must not be able to use it up.
+    const globalLimit = invoiceLimiter.checkGlobal(client);
+    if (!globalLimit.allowed) return refuse(request, response, globalLimit);
 
     if (pendingInvoices >= config.maxPendingInvoices) {
       return send(request, response, 503, errorBody('Busy, try again in a moment'), {
@@ -652,14 +677,20 @@ export function createHandler({ config, phoenixd, log = () => {}, clock = Date.n
   }
 
   async function route(request, response, entry) {
-    if (request.method !== 'GET' && request.method !== 'HEAD') {
-      return send(request, response, 405, errorBody('Method not allowed'), { allow: 'GET, HEAD' });
+    const queryStart = request.url.indexOf('?');
+    const path = queryStart === -1 ? request.url : request.url.slice(0, queryStart);
+
+    // The callback creates an invoice: HEAD, which asks for no body, has no
+    // business doing that.
+    const methods = path === callbackRoute ? ['GET'] : ['GET', 'HEAD'];
+    if (!methods.includes(request.method)) {
+      return send(request, response, 405, errorBody('Method not allowed'), {
+        allow: methods.join(', '),
+      });
     }
     if (request.url.length > MAX_URL_LENGTH) {
       return send(request, response, 414, errorBody('Request URL too long'));
     }
-    const queryStart = request.url.indexOf('?');
-    const path = queryStart === -1 ? request.url : request.url.slice(0, queryStart);
 
     if (path === lookupRoute) {
       entry.route = 'lookup';
@@ -700,7 +731,9 @@ export function createHttpServer(options) {
       maxHeaderSize: 8192,
       headersTimeout: 10_000,
       requestTimeout: 15_000,
-      keepAliveTimeout: 5_000,
+      // Longer than the 90 s a tunnel connector keeps its idle connections,
+      // so that it never reuses one this server has just closed.
+      keepAliveTimeout: 95_000,
     },
     createHandler(options),
   );
@@ -746,11 +779,15 @@ export async function reportPhoenixd({
       }
     }
     await new Promise((resolve) => {
-      const timer = setTimeout(resolve, intervalMs);
-      signal.addEventListener('abort', () => {
+      const onAbort = () => {
         clearTimeout(timer);
         resolve();
-      });
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, intervalMs);
+      signal.addEventListener('abort', onAbort, { once: true });
     });
   }
 }

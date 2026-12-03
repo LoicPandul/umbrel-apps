@@ -96,16 +96,38 @@ test('the number of tracked clients is bounded, least recently used first out', 
   assert.equal(limiter.check('a').allowed, false); // "a" kept its empty bucket
 });
 
-test('client key is the address for IPv4 and the /64 for IPv6', () => {
+test('client key is the address for IPv4 and the /56 for IPv6', () => {
   assert.equal(clientKey('203.0.113.7'), '203.0.113.7');
   assert.equal(clientKey(' 203.0.113.7 '), '203.0.113.7');
   assert.equal(clientKey('::ffff:203.0.113.7'), '203.0.113.7');
-  assert.equal(clientKey('2001:db8:1:2:3:4:5:6'), '2001:0db8:0001:0002::/64');
-  assert.equal(clientKey('2001:db8:1:2::9'), '2001:0db8:0001:0002::/64');
+  assert.equal(clientKey('2001:db8:1:2:3:4:5:6'), '2001:0db8:0001:0000::/56');
+  assert.equal(clientKey('2001:db8:1:1234::9'), '2001:0db8:0001:1200::/56');
   assert.equal(clientKey('2001:DB8:1:2:ffff::1'), clientKey('2001:db8:1:2::9'));
-  assert.notEqual(clientKey('2001:db8:1:3::9'), clientKey('2001:db8:1:2::9'));
-  assert.equal(clientKey('::1'), '0000:0000:0000:0000::/64');
-  assert.equal(clientKey('fe80::1%eth0'), 'fe80:0000:0000:0000::/64');
+  // The 256 /64 networks of one /56 are one client.
+  assert.equal(clientKey('2001:db8:1:1200::9'), clientKey('2001:db8:1:12ff::9'));
+  assert.notEqual(clientKey('2001:db8:1:1300::9'), clientKey('2001:db8:1:12ff::9'));
+  assert.equal(clientKey('::1'), '0000:0000:0000:0000::/56');
+  assert.equal(clientKey('fe80::1%eth0'), 'fe80:0000:0000:0000::/56');
+});
+
+test('the shared bucket can be charged apart from the client bucket', () => {
+  const limiter = new RateLimiter({
+    perClient: { capacity: 3, refillPerSecond: 0 },
+    global: { capacity: 1, refillPerSecond: 0 },
+    clock: () => 0,
+  });
+  // Client checks alone never touch the shared bucket.
+  assert.equal(limiter.checkClient('a').allowed, true);
+  assert.equal(limiter.checkClient('b').allowed, true);
+  assert.equal(limiter.global.tokens, 1);
+
+  assert.equal(limiter.checkGlobal('a').allowed, true);
+  // The shared bucket is empty: "b" is refused and gets its token back.
+  const refused = limiter.checkGlobal('b');
+  assert.equal(refused.allowed, false);
+  assert.equal(refused.scope, 'global');
+  assert.equal(limiter.clients.get('a').tokens, 2);
+  assert.equal(limiter.clients.get('b').tokens, 3);
 });
 
 test('client key falls back to a single shared key for anything else', () => {

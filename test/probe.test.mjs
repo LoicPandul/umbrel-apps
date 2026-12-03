@@ -1,6 +1,7 @@
 // The start-up probe that reports when phoenixd becomes reachable.
 
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 
@@ -82,6 +83,21 @@ test('keeps trying until phoenixd answers, logging each kind of failure once', a
     { event: 'phoenixd-not-ready', error: 'phoenixd answered HTTP 503' },
     { event: 'phoenixd-ready', chain: 'mainnet' },
   ]);
+});
+
+test('retrying piles up no listener on the stop signal', async () => {
+  reportedChain = 'mainnet';
+  failuresLeft = 20;
+  const { stopping, done } = await probe('mainnet');
+  // While it retries, at most the listener of the current wait is attached.
+  let most = 0;
+  const watch = setInterval(() => {
+    most = Math.max(most, getEventListeners(stopping.signal, 'abort').length);
+  }, 2);
+  await done;
+  clearInterval(watch);
+  assert.ok(most <= 1, 'saw ' + most + ' listeners at once');
+  assert.equal(getEventListeners(stopping.signal, 'abort').length, 0);
 });
 
 test('stops when asked to', async () => {

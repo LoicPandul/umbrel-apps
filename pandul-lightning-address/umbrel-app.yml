@@ -28,11 +28,15 @@ repo: https://github.com/LoicPandul/umbrel-apps
 support: https://github.com/LoicPandul/umbrel-apps/issues
 
 port: 4753
+icon: https://pandul.fr/assets/img/logo.svg
 gallery: []
 path: "/.well-known/lnurlp/sats"
 
 defaultUsername: ""
 defaultPassword: ""
+
+# The app terminal opens in the phoenixd container, where phoenix-cli lives.
+defaultShell: phoenixd
 
 submitter: Pandul
 submission: https://github.com/LoicPandul/umbrel-apps

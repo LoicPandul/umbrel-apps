@@ -20,13 +20,14 @@ services:
       - --http-password-limited-access
       - ${APP_SEED}
       # How much inbound liquidity is bought at a time and what it may cost,
-      # written out so that a new version cannot change them unnoticed. The
-      # mining fee cap is half of phoenixd's own: above it, a payment that
-      # needs new liquidity is refused rather than paid for.
+      # written out so that a new version cannot change them unnoticed. They
+      # are the values phoenixd 0.9.3 picks by itself. Above the mining fee
+      # cap, in sats, a payment that needs new liquidity is refused rather
+      # than paid for.
       - --auto-liquidity
       - 2m
       - --max-mining-fee
-      - "10000"
+      - "20000"
       - --max-fee-credit
       - 50k
     # Kept off the network that all Umbrel apps share: only the LNURL server

@@ -15,7 +15,7 @@ services:
       - --auto-liquidity
       - 2m
       - --max-mining-fee
-      - "10000"
+      - "20000"
       - --max-fee-credit
       - 50k
     volumes: !override

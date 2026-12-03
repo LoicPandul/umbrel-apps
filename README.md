@@ -21,9 +21,10 @@ The static file must be the exact answer of the app's own `/.well-known/lnurlp/s
 
 ### Security
 
-- phoenixd's API is never published on the host. On the internal app network it requires a password.
+- phoenixd's API is never published on the host. It sits on a network private to the app, out of reach of the other apps, and requires a password.
 - The LNURL-pay server only holds phoenixd's limited-access password, which can create invoices but cannot send payments. The password is derived on the device at install; no secret is stored in this repository.
-- The server answers two `GET` routes and nothing else. Requests are rate limited per client and globally. Logs hold no address, comment, invoice or URL.
+- The server answers two `GET` routes and nothing else. Logs hold no address, comment, invoice or URL.
+- Requests are rate limited per client and globally. The per-client limit relies on the `CF-Connecting-IP` header, which another app on the device could forge, and many addresses together can still use up the global budget: add a rate-limiting rule on the callback host as well.
 - Every invoice is checked (network, amount, description hash) before it is handed out.
 - Containers run unprivileged, and the LNURL-pay server on a read-only file system.
 
@@ -46,6 +47,7 @@ Fork the repository, then change `LNURL_IDENTIFIER`, `LNURL_PUBLIC_BASE_URL` and
 ```sh
 node --test "test/*.test.mjs"   # unit and HTTP tests, no network
 test/e2e/testnet.sh             # the same compose stack on testnet, with Docker
+node tools/check-address.mjs name@domain.tld   # asks a live address for an invoice and checks it
 ```
 
 The server lives in `pandul-lightning-address/lnurl-server.mjs.template`. umbrelOS passes it through `envsubst`, so it must not contain a dollar sign followed by a letter, an underscore or an opening brace; the tests enforce it.

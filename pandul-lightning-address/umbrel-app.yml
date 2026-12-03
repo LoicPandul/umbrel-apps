@@ -13,7 +13,7 @@ description: >-
   Never run two instances with the same seed.
 
 
-  The node only receives. Its API is not published on the device and is password-protected on the internal app network.
+  The node only receives. Its API is not published on the device: it sits on a network private to the app, behind a password.
   The LNURL-pay server authenticates with the limited-access password, which cannot send payments.
 
 

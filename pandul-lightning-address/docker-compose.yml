@@ -18,11 +18,11 @@ services:
     command:
       - --http-password-limited-access
       - ${APP_SEED}
+    # Kept off the network that all Umbrel apps share: only the LNURL server
+    # can reach the API.
     networks:
-      default:
-        aliases:
-          # Container names have underscores, which are not valid in hostnames.
-          - pandul-lightning-address-phoenixd
+      phoenixd:
+        ipv4_address: 10.47.83.2
     volumes:
       - ${APP_DATA_DIR}/data/phoenixd:/phoenix/.phoenix
 
@@ -46,7 +46,9 @@ services:
       LNURL_DESCRIPTION: Sats for pandul.fr
       LNURL_MIN_SENDABLE_SAT: 1
       LNURL_MAX_SENDABLE_SAT: 2000000
-      PHOENIXD_URL: http://pandul-lightning-address-phoenixd:9740
+      # A fixed address rather than a name: on the shared network, any app
+      # can answer to any name.
+      PHOENIXD_URL: http://10.47.83.2:9740
       PHOENIXD_PASSWORD: ${APP_SEED}
       PHOENIXD_CHAIN: mainnet
       # The tunnel is the only way in from the Internet and sets this header.
@@ -54,6 +56,16 @@ services:
     networks:
       default:
         aliases:
+          # Container names have underscores, which are not valid in hostnames.
           - pandul-lightning-address-lnurl
+      phoenixd:
+        ipv4_address: 10.47.83.3
     volumes:
       - ${APP_DATA_DIR}/lnurl-server.mjs:/app/lnurl-server.mjs:ro
+
+networks:
+  # Private to this app. Not internal: phoenixd needs the Internet.
+  phoenixd:
+    ipam:
+      config:
+        - subnet: 10.47.83.0/29

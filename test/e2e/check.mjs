@@ -125,15 +125,38 @@ const published = docker('port', phoenixd).trim();
 assert.equal(published, '', 'phoenixd publishes a port: ' + published);
 step('no other route answers, and phoenixd publishes no port');
 
-// 6. The LNURL container runs unprivileged on a read-only file system.
+// 6. phoenixd sits on the app's private network only: the LNURL container
+// reaches its API, a container on the network shared with other apps does not.
 const lnurl = container('lnurl');
 const inspect = JSON.parse(docker('inspect', lnurl))[0];
+const phoenixdNetworks = JSON.parse(docker('inspect', phoenixd))[0].NetworkSettings.Networks;
+const privateNetwork = project + '_phoenixd';
+const sharedNetwork = project + '_default';
+assert.deepEqual(Object.keys(phoenixdNetworks), [privateNetwork]);
+assert.deepEqual(Object.keys(inspect.NetworkSettings.Networks).sort(), [sharedNetwork, privateNetwork].sort());
+const phoenixdAddress = phoenixdNetworks[privateNetwork].IPAddress;
+const phoenixdUrl = inspect.Config.Env.find((entry) => entry.startsWith('PHOENIXD_URL=')).split('=')[1];
+assert.equal(phoenixdUrl, 'http://' + phoenixdAddress + ':9740');
+const connect =
+  'const socket = require("node:net").connect({ host: process.argv[1], port: 9740, timeout: 4000 });' +
+  'const end = (word) => { console.log(word); socket.destroy(); };' +
+  'socket.on("connect", () => end("open"));' +
+  'socket.on("timeout", () => end("closed"));' +
+  'socket.on("error", () => end("closed"));';
+assert.equal(docker('exec', lnurl, 'node', '-e', connect, phoenixdAddress).trim(), 'open');
+const outsider = docker(
+  'run', '--rm', '--network', sharedNetwork, '--entrypoint', 'node', inspect.Config.Image, '-e', connect, phoenixdAddress,
+).trim();
+assert.equal(outsider, 'closed', 'the phoenixd API answers on the shared network');
+step('phoenixd is on the private network only; its API is closed to the shared network');
+
+// 7. The LNURL container runs unprivileged on a read-only file system.
 assert.equal(inspect.Config.User, '1000:1000');
 assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
 assert.deepEqual(inspect.HostConfig.CapDrop, ['ALL']);
 step('the LNURL container runs as 1000:1000, read-only, without capabilities');
 
-// 7. The start-up probe reports phoenixd on the expected chain. It retries
+// 8. The start-up probe reports phoenixd on the expected chain. It retries
 // every 15 seconds, so the line may come after the checks above.
 const logs = await waitFor('start-up probe', async () => {
   const text = docker('logs', lnurl);
@@ -143,7 +166,7 @@ assert.match(logs, /"event":"phoenixd-ready","chain":"testnet3"/);
 assert.doesNotMatch(logs, /phoenixd-wrong-chain/);
 step('the start-up probe reports phoenixd ready on testnet3');
 
-// 8. The logs hold neither the comment, the invoice nor the password.
+// 9. The logs hold neither the comment, the invoice nor the password.
 const password = inspect.Config.Env.find((entry) => entry.startsWith('PHOENIXD_PASSWORD=')).split('=')[1];
 assert.ok(password.length >= 32);
 for (const secret of [COMMENT, encodeURIComponent(COMMENT), answer.pr, password]) {

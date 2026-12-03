@@ -62,7 +62,12 @@ export function fakeInvoice({
 }) {
   const hrp = 'ln' + network + (amountSat === undefined ? '' : String(BigInt(amountSat) * 10n) + 'n');
   const data = [...intToWords(timestamp, 7)];
-  if (paymentHash) data.push(...tagged(1, bytesToWords(createHash('sha256').update('payment').digest())));
+  // `true` gives every invoice the same payment hash; 64 hex digits give that one.
+  const hash =
+    typeof paymentHash === 'string'
+      ? Buffer.from(paymentHash, 'hex')
+      : createHash('sha256').update('payment').digest();
+  if (paymentHash) data.push(...tagged(1, bytesToWords(hash)));
   if (descriptionHash) data.push(...tagged(23, bytesToWords(Buffer.from(descriptionHash, 'hex'))));
   if (description !== undefined) data.push(...tagged(13, bytesToWords(Buffer.from(description, 'utf8'))));
   if (expirySeconds !== undefined) data.push(...tagged(6, intToWords(expirySeconds, 4)));

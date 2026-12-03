@@ -157,3 +157,57 @@ test('an error never quotes the password', () => {
   const message = errorOf({ PHOENIXD_PASSWORD: 'hunter2-secret', PORT: 'abc' });
   assert.doesNotMatch(message, /hunter2/);
 });
+
+test('zaps are off unless a key file is named, and then need relays', () => {
+  const defaults = loadConfig(base);
+  assert.equal(defaults.nostrKeyFile, '');
+  assert.deepEqual(defaults.nostrRelays, []);
+  assert.equal(defaults.nostrPubkey, null);
+
+  const config = loadConfig({
+    ...base,
+    NOSTR_KEY_FILE: '/nostr/key',
+    NOSTR_RELAYS: 'wss://relay.example  wss://Other.Example/inbox,wss://relay.example:8443\nwss://relay.example/',
+  });
+  assert.equal(config.nostrKeyFile, '/nostr/key');
+  assert.deepEqual(config.nostrRelays, [
+    'wss://relay.example/',
+    'wss://other.example/inbox',
+    'wss://relay.example:8443/',
+  ]);
+  // Never set from the environment: it is derived from the key file.
+  assert.equal(loadConfig({ ...base, NOSTR_PUBKEY: 'ab'.repeat(32) }).nostrPubkey, null);
+
+  assert.match(errorOf({ NOSTR_KEY_FILE: '/nostr/key' }), /NOSTR_RELAYS is required/);
+  // Relays without a key file change nothing.
+  assert.equal(loadConfig({ ...base, NOSTR_RELAYS: 'wss://relay.example' }).nostrKeyFile, '');
+});
+
+test('a relay is a domain name reached over TLS, nothing else', () => {
+  const refusedRelays = [
+    'ws://relay.example',
+    'https://relay.example',
+    'http://relay.example',
+    'relay.example',
+    'wss://127.0.0.1',
+    'wss://10.47.83.2:9740',
+    'wss://0x7f.1',
+    'wss://2130706433',
+    'wss://[::1]',
+    'wss://[fd00::2]:443',
+    'wss://localhost',
+    'wss://phoenixd',
+    'wss://user:password@relay.example',
+    'wss://relay.example/?key=value',
+    'wss://relay.example/#fragment',
+    'wss://',
+    'not a url',
+  ];
+  for (const relay of refusedRelays) {
+    assert.match(errorOf({ NOSTR_KEY_FILE: '/nostr/key', NOSTR_RELAYS: relay }), /NOSTR_RELAYS/, relay);
+    assert.match(errorOf({ NOSTR_RELAYS: 'wss://relay.example ' + relay }), /NOSTR_RELAYS/, relay);
+  }
+  const nine = Array.from({ length: 9 }, (unused, index) => 'wss://relay' + index + '.example').join(' ');
+  assert.match(errorOf({ NOSTR_RELAYS: nine }), /at most 8/);
+  assert.equal(loadConfig({ ...base, NOSTR_RELAYS: nine.slice(0, nine.lastIndexOf(' ')) }).nostrRelays.length, 8);
+});

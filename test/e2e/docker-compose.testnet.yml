@@ -25,6 +25,39 @@ services:
   lnurl:
     environment:
       PHOENIXD_CHAIN: testnet
+      # Zap receipts go to the relay of this run, never to a public one.
+      NOSTR_RELAYS: wss://relay.zaps.test:8443
+      NODE_EXTRA_CA_CERTS: /certs/cert.pem
+    volumes:
+      - ${E2E_CERTS}:/certs:ro
+
+  # A local relay over TLS, with a certificate made for the run.
+  relay: &relay
+    image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["node", "/test/e2e/relay-stand-in.mjs", "/certs/key.pem", "/certs/cert.pem"]
+    volumes:
+      - ${E2E_TEST_DIR}:/test:ro
+      - ${E2E_CERTS}:/certs:ro
+    networks:
+      default:
+        aliases:
+          - relay.zaps.test
+
+  # A second relay, off the list of the server, that a zap request names:
+  # nothing must ever connect to it.
+  decoy:
+    <<: *relay
+    networks:
+      default:
+        aliases:
+          - decoy.zaps.test
 
   # No tunnel is opened: a local stand-in takes the connector's place, with
   # its address, its network and its restrictions, and is the only container

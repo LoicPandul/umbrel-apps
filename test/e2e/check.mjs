@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 
 import { decodeInvoice, sha256Hex } from '../helpers/load-server.mjs';
+import { zapRequest } from '../helpers/zap-request.mjs';
 
 const [base, project, appCompose] = process.argv.slice(2);
 const AMOUNT_MSAT = 21_000;
@@ -251,5 +252,98 @@ for (const secret of [COMMENT, encodeURIComponent(COMMENT), answer.pr, password]
   assert.ok(!logs.includes(secret), 'the logs contain a value they should not');
 }
 step('logs: ' + logs.trim().split('\n').length + ' lines, no comment, invoice or password');
+
+// 14. Nostr zaps. The key of the receipts was created at the first start, in
+// a file of its own that the LNURL container alone mounts, and the pay
+// request announces its public key. The file itself is never read here.
+assert.equal(lookup.allowsNostr, true);
+assert.match(lookup.nostrPubkey, /^[0-9a-f]{64}$/);
+assert.equal(docker('exec', lnurl, 'stat', '-c', '%a %u:%g %s', '/nostr/key').trim(), '600 1000:1000 65');
+assert.match(logs, new RegExp('"event":"nostr-enabled","pubkey":"' + lookup.nostrPubkey + '","relays":1'));
+const keyMount = inspect.Mounts.find((mount) => mount.Destination === '/nostr');
+assert.equal(keyMount.RW, true);
+for (const [name, details] of [['phoenixd', phoenixdInspect], ['tunnel', tunnelInspect]]) {
+  assert.ok(!details.Mounts.some((mount) => mount.Source.startsWith(keyMount.Source)), name + ' mounts the key');
+}
+step('zaps: receipt key ' + lookup.nostrPubkey + ', in a file of mode 600 that the LNURL server alone mounts');
+
+// 15. A zap request, on the same route: its invoice commits to the request
+// and to nothing else, as phoenixd reads it.
+const ZAP_MESSAGE = 'e2e zap';
+const zap = zapRequest({
+  amountMsat: AMOUNT_MSAT,
+  content: ZAP_MESSAGE,
+  relays: ['wss://relay.zaps.test:8443', 'wss://decoy.zaps.test:8443'],
+});
+const zapRaw = JSON.stringify(zap);
+const zapQuery = (event) => '?amount=' + AMOUNT_MSAT + '&nostr=' + encodeURIComponent(JSON.stringify(event));
+// The checks above used some of the invoices one client may ask for: wait
+// for the allowance to come back rather than fail on it.
+const askCallback = (event) =>
+  waitFor('callback allowance', async () => {
+    const result = await getJson(callback.pathname + zapQuery(event));
+    return { done: result.status !== 429, value: result, reason: 'too many requests' };
+  });
+const zapAnswer = await askCallback(zap);
+assert.equal(zapAnswer.status, 200, JSON.stringify(zapAnswer.body));
+const zapInvoice = decodeInvoice(zapAnswer.body.pr);
+assert.equal(zapInvoice.descriptionHash, sha256Hex(zapRaw));
+assert.notEqual(zapInvoice.descriptionHash, sha256Hex(lookup.metadata));
+const zapDecoded = JSON.parse(
+  docker('exec', phoenixd, '/phoenix/phoenix-cli', 'decodeinvoice', '--invoice', zapAnswer.body.pr),
+);
+assert.equal(zapDecoded.descriptionHash, sha256Hex(zapRaw));
+assert.equal(zapDecoded.amount, AMOUNT_MSAT);
+assert.equal(zapDecoded.paymentHash, zapInvoice.paymentHash);
+const zapsListed = () =>
+  JSON.parse(
+    docker('exec', phoenixd, '/phoenix/phoenix-cli', 'listincomingpayments', '--all', 'true', '--externalId', ZAP_MESSAGE),
+  );
+assert.equal(zapsListed().length, 1);
+assert.equal(zapsListed()[0].paymentHash, zapInvoice.paymentHash);
+step('zap request of ' + zapRaw.length + ' characters: phoenixd decodes its invoice, descriptionHash=sha256(zap request)');
+
+// 16. Zap requests that must be refused, and create nothing.
+const forged = { ...zap, sig: zapRequest({ content: 'another event' }).sig };
+for (const [event, reason] of [
+  [forged, /signature is not valid/],
+  [zapRequest({ amountMsat: AMOUNT_MSAT + 1000, content: ZAP_MESSAGE }), /amount differs/],
+  [zapRequest({ amountMsat: AMOUNT_MSAT, content: ZAP_MESSAGE, kind: 1 }), /kind 9734/],
+]) {
+  const { status, body } = await askCallback(event);
+  assert.equal(status, 400, String(reason));
+  assert.match(body.reason, reason);
+}
+assert.equal(zapsListed().length, 1, 'a refused zap request created an invoice');
+step('a forged signature, another amount and another kind of event are refused; no invoice created');
+
+// 17. What the server asks phoenixd once an invoice is out, with the limited
+// password: whether it was paid. Only that is printed, never the answer.
+const ask =
+  'fetch(process.env.PHOENIXD_URL + "/payments/incoming/" + process.argv[1], { headers: { authorization: ' +
+  '"Basic " + Buffer.from("lnurl:" + process.env.PHOENIXD_PASSWORD).toString("base64") } })' +
+  '.then(async (answer) => { const body = answer.status === 200 ? await answer.json() : {};' +
+  ' console.log(answer.status + " " + body.isPaid + " " + (body.paymentHash === process.argv[1])); });';
+assert.equal(docker('exec', lnurl, 'node', '-e', ask, zapInvoice.paymentHash).trim(), '200 false true');
+assert.equal(docker('exec', lnurl, 'node', '-e', ask, 'ee'.repeat(32)).trim(), '404 undefined false');
+step('phoenixd tells the limited password that the invoice is unpaid, and knows no other');
+
+// 18. Unpaid: no receipt. The relay of the run was never sent an event, the
+// relay the zap request names besides was never contacted, and the logs
+// hold nothing of the zap request.
+await sleep(8000);
+const relayLogs = docker('logs', container('relay'));
+const decoyLogs = docker('logs', container('decoy'));
+assert.match(relayLogs, /"listening":8443/);
+assert.match(decoyLogs, /"listening":8443/);
+assert.doesNotMatch(relayLogs, /"event"/);
+assert.doesNotMatch(decoyLogs, /"connection"|"event"/);
+const zapLogs = docker('logs', lnurl);
+assert.doesNotMatch(zapLogs, /zap-receipt/);
+assert.match(zapLogs, /"route":"callback","method":"GET","amountSat":21,"comment":true,"zap":true,"status":200/);
+for (const value of [zap.pubkey, zap.id, zap.sig, ZAP_MESSAGE, zapAnswer.body.pr, password]) {
+  assert.ok(!zapLogs.includes(value), 'the logs contain a value they should not');
+}
+step('unpaid zap: no receipt sent, no relay contacted, nothing of the zap request in the logs');
 
 console.log('All end-to-end checks passed.');

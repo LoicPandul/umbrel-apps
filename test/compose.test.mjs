@@ -95,7 +95,7 @@ test('invoices are served to the tunnel only', { skip }, () => {
 
 test('each secret is mounted or passed where it is needed, nowhere else', { skip }, () => {
   assert.deepEqual(mountsOf('phoenixd'), [APP_DATA_DIR + '/data/phoenixd']);
-  assert.deepEqual(mountsOf('lnurl'), [APP_DATA_DIR + '/lnurl-server.mjs']);
+  assert.deepEqual(mountsOf('lnurl'), [APP_DATA_DIR + '/lnurl-server.mjs', APP_DATA_DIR + '/data/nostr']);
   assert.deepEqual(mountsOf('tunnel'), [APP_DATA_DIR + '/data/tunnel']);
   assert.equal(services.lnurl.volumes[0].read_only, true);
   assert.equal(services.tunnel.volumes[0].read_only, true);
@@ -143,4 +143,40 @@ test('phoenixd runs with explicit liquidity limits', { skip }, () => {
   assert.equal(option('--auto-liquidity'), '2m');
   assert.equal(option('--max-fee-credit'), '50k');
   assert.ok(Number(option('--max-mining-fee')) >= 5000 && Number(option('--max-mining-fee')) <= 20000);
+});
+
+test('the key of the zap receipts is held by the LNURL server alone', { skip }, () => {
+  const nostr = APP_DATA_DIR + '/data/nostr';
+  const holders = Object.keys(services).filter((name) => mountsOf(name).some((source) => source.startsWith(nostr)));
+  assert.deepEqual(holders, ['lnurl']);
+  // The server creates the key itself: the one mount it may write to.
+  const [code, key] = services.lnurl.volumes;
+  assert.equal(code.read_only, true);
+  assert.equal(key.target, '/nostr');
+  assert.notEqual(key.read_only, true);
+  assert.equal(services.lnurl.environment.NOSTR_KEY_FILE, '/nostr/key');
+  // The key comes from that file, never from the compose file.
+  assert.doesNotMatch(text, /NOSTR_(SECRET|PRIVATE)|nsec1|npub1/i);
+  const keyLike = text.split('\n').filter((line) => /\b[0-9a-f]{64}\b/.test(line.replace(/@sha256:[0-9a-f]{64}/, '')));
+  assert.deepEqual(keyLike, []);
+});
+
+test('zap receipts go to a short list of relays, by name and over TLS', { skip }, () => {
+  const relays = services.lnurl.environment.NOSTR_RELAYS.split(' ');
+  assert.ok(relays.length >= 2 && relays.length <= 4, relays.length + ' relays');
+  for (const relay of relays) {
+    assert.match(relay, /^wss:\/\/[a-z0-9-]+(\.[a-z0-9-]+)+$/, relay);
+  }
+  assert.equal(new Set(relays).size, relays.length);
+});
+
+test('the server accepts the configuration of the compose file', { skip }, async () => {
+  const { loadConfig } = await import('./helpers/load-server.mjs');
+  const config = loadConfig(services.lnurl.environment);
+  assert.equal(config.nostrKeyFile, '/nostr/key');
+  assert.deepEqual(
+    config.nostrRelays.map((relay) => relay.replace(/\/$/, '')),
+    services.lnurl.environment.NOSTR_RELAYS.split(' '),
+  );
+  assert.equal(config.identifier, 'sats@pandul.fr');
 });

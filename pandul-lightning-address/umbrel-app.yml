@@ -2,7 +2,7 @@ manifestVersion: 1
 id: pandul-lightning-address
 category: bitcoin
 name: Lightning Address
-version: "1.0.1"
+version: "1.1.0"
 tagline: Receive Lightning payments at sats@pandul.fr
 description: >-
   Receives Lightning payments at sats@pandul.fr with phoenixd, a self-custodial Lightning node that manages its own channels and liquidity.
@@ -10,7 +10,7 @@ description: >-
 
   Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: >-
-  The cap on mining fees for new inbound liquidity is now 20,000 sats, the default of phoenixd.
+  The address now takes Nostr zaps (NIP-57): a zap gets its own invoice, and a signed receipt is sent to Nostr relays once it is paid. The key that signs the receipts is created on the device at the first start and never leaves it.
 
 developer: Pandul
 website: https://pandul.fr

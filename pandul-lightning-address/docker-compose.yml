@@ -77,6 +77,11 @@ services:
       INVOICE_RATE_GLOBAL_PER_MINUTE: 6
       # What the app shows on the device: the pay request, never an invoice.
       STATUS_PORT: 8081
+      # Nostr zaps (NIP-57). The key that signs the receipts is created at the
+      # first start, in a directory no other container mounts. The receipts
+      # go to these relays and to no other, whatever a zap request names.
+      NOSTR_KEY_FILE: /nostr/key
+      NOSTR_RELAYS: wss://relay.damus.io wss://nos.lol wss://relay.primal.net
     networks:
       default:
       phoenixd:
@@ -85,6 +90,7 @@ services:
         ipv4_address: 10.47.83.11
     volumes:
       - ${APP_DATA_DIR}/lnurl-server.mjs:/app/lnurl-server.mjs:ro
+      - ${APP_DATA_DIR}/data/nostr:/nostr
 
   # The way in from the Internet: an outbound connection, no port opened on
   # the device or on the router.

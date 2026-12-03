@@ -6,7 +6,8 @@
 // opening brace. Strings are therefore built with "+" and not with template
 // literals. test/template.test.mjs enforces it.
 
-import { createHash } from 'node:crypto';
+import { createECDH, createHash, randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { isIPv4, isIPv6 } from 'node:net';
 import { pathToFileURL } from 'node:url';
@@ -191,6 +192,165 @@ export function assertInvoiceMatches(invoice, { networks, amountMsat, metadata, 
 }
 
 // ---------------------------------------------------------------------------
+// BIP-340 Schnorr signatures over secp256k1, for Nostr events (NIP-01).
+//
+// Checking a signature handles public data only and is written here with
+// BigInt. Signing multiplies the base point by a secret: that is left to
+// OpenSSL, through an ECDH key pair, and only the final modular step is done
+// here. Every signature is checked before it is used.
+// ---------------------------------------------------------------------------
+
+const FIELD_PRIME = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
+const CURVE_ORDER = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const BASE_POINT = [
+  0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n,
+  0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n,
+  1n,
+];
+// Jacobian coordinates [X, Y, Z]; Z = 0 is the point at infinity.
+const INFINITY = [0n, 1n, 0n];
+
+function mod(value, modulus = FIELD_PRIME) {
+  const rest = value % modulus;
+  return rest >= 0n ? rest : rest + modulus;
+}
+
+function modPow(base, exponent, modulus) {
+  let result = 1n;
+  let power = mod(base, modulus);
+  for (let left = exponent; left > 0n; left >>= 1n) {
+    if (left & 1n) result = (result * power) % modulus;
+    power = (power * power) % modulus;
+  }
+  return result;
+}
+
+function pointDouble([x, y, z]) {
+  if (z === 0n || y === 0n) return INFINITY;
+  const a = mod(x * x);
+  const b = mod(y * y);
+  const c = mod(b * b);
+  const d = mod(2n * ((x + b) * (x + b) - a - c));
+  const e = mod(3n * a);
+  const x3 = mod(e * e - 2n * d);
+  return [x3, mod(e * (d - x3) - 8n * c), mod(2n * y * z)];
+}
+
+function pointAdd(p, q) {
+  if (p[2] === 0n) return q;
+  if (q[2] === 0n) return p;
+  const [x1, y1, z1] = p;
+  const [x2, y2, z2] = q;
+  const z1z1 = mod(z1 * z1);
+  const z2z2 = mod(z2 * z2);
+  const u1 = mod(x1 * z2z2);
+  const u2 = mod(x2 * z1z1);
+  const s1 = mod(y1 * z2 * z2z2);
+  const s2 = mod(y2 * z1 * z1z1);
+  const h = mod(u2 - u1);
+  const r = mod(2n * (s2 - s1));
+  if (h === 0n) return r === 0n ? pointDouble(p) : INFINITY;
+  const i = mod(4n * h * h);
+  const j = mod(h * i);
+  const v = mod(u1 * i);
+  const x3 = mod(r * r - j - 2n * v);
+  return [x3, mod(r * (v - x3) - 2n * s1 * j), mod(((z1 + z2) * (z1 + z2) - z1z1 - z2z2) * h)];
+}
+
+// a*P + b*Q in one pass over the bits of both scalars.
+function doubleMultiply(a, p, b, q) {
+  const both = pointAdd(p, q);
+  let result = INFINITY;
+  for (let bit = 255n; bit >= 0n; bit--) {
+    result = pointDouble(result);
+    const inA = (a >> bit) & 1n;
+    const inB = (b >> bit) & 1n;
+    if (inA && inB) result = pointAdd(result, both);
+    else if (inA) result = pointAdd(result, p);
+    else if (inB) result = pointAdd(result, q);
+  }
+  return result;
+}
+
+function toAffine([x, y, z]) {
+  if (z === 0n) return null;
+  const inverse = modPow(z, FIELD_PRIME - 2n, FIELD_PRIME);
+  const inverse2 = mod(inverse * inverse);
+  return [mod(x * inverse2), mod(y * inverse2 * inverse)];
+}
+
+// The point of the curve with this x coordinate and an even y, or null.
+function liftX(x) {
+  if (x >= FIELD_PRIME) return null;
+  const c = mod(x * x * x + 7n);
+  const y = modPow(c, (FIELD_PRIME + 1n) / 4n, FIELD_PRIME);
+  if (mod(y * y) !== c) return null;
+  return [x, y & 1n ? FIELD_PRIME - y : y, 1n];
+}
+
+function toBigInt(bytes) {
+  return bytes.length === 0 ? 0n : BigInt('0x' + bytes.toString('hex'));
+}
+
+function to32Bytes(value) {
+  return Buffer.from(value.toString(16).padStart(64, '0'), 'hex');
+}
+
+function taggedHash(tag, ...parts) {
+  const tagHash = createHash('sha256').update(tag, 'utf8').digest();
+  const hash = createHash('sha256').update(tagHash).update(tagHash);
+  for (const part of parts) hash.update(part);
+  return hash.digest();
+}
+
+// BIP-340 verification. `publicKey` is 32 bytes, `signature` 64 bytes.
+export function schnorrVerify(publicKey, message, signature) {
+  if (publicKey.length !== 32 || signature.length !== 64) return false;
+  const point = liftX(toBigInt(publicKey));
+  if (point === null) return false;
+  const r = toBigInt(signature.subarray(0, 32));
+  const s = toBigInt(signature.subarray(32));
+  if (r >= FIELD_PRIME || s >= CURVE_ORDER) return false;
+  const e = mod(
+    toBigInt(taggedHash('BIP0340/challenge', signature.subarray(0, 32), publicKey, message)),
+    CURVE_ORDER,
+  );
+  // s*G - e*P
+  const result = toAffine(doubleMultiply(s, BASE_POINT, mod(-e, CURVE_ORDER), point));
+  return result !== null && (result[1] & 1n) === 0n && result[0] === r;
+}
+
+// secret*G, computed by OpenSSL. Throws unless 0 < secret < curve order.
+function multiplyBasePoint(secret) {
+  const pair = createECDH('secp256k1');
+  pair.setPrivateKey(secret);
+  const point = pair.getPublicKey();
+  return { x: Buffer.from(point.subarray(1, 33)), oddY: (point[64] & 1) === 1 };
+}
+
+// The 32-byte public key (x only) of a 32-byte secret key.
+export function schnorrPublicKey(secretKey) {
+  if (secretKey.length !== 32) throw new Error('a secret key is 32 bytes long');
+  return multiplyBasePoint(secretKey).x;
+}
+
+// BIP-340 signature of `message` with fresh randomness in `auxRand`.
+export function schnorrSign(secretKey, message, auxRand = randomBytes(32)) {
+  if (secretKey.length !== 32 || auxRand.length !== 32) throw new Error('32 bytes expected');
+  const own = multiplyBasePoint(secretKey);
+  const d = own.oddY ? CURVE_ORDER - toBigInt(secretKey) : toBigInt(secretKey);
+  const masked = to32Bytes(d ^ toBigInt(taggedHash('BIP0340/aux', auxRand)));
+  const k0 = mod(toBigInt(taggedHash('BIP0340/nonce', masked, own.x, message)), CURVE_ORDER);
+  if (k0 === 0n) throw new Error('signing failed');
+  const nonce = multiplyBasePoint(to32Bytes(k0));
+  const k = nonce.oddY ? CURVE_ORDER - k0 : k0;
+  const e = mod(toBigInt(taggedHash('BIP0340/challenge', nonce.x, own.x, message)), CURVE_ORDER);
+  const signature = Buffer.concat([nonce.x, to32Bytes(mod(k + e * d, CURVE_ORDER))]);
+  if (!schnorrVerify(own.x, message, signature)) throw new Error('signing failed');
+  return signature;
+}
+
+// ---------------------------------------------------------------------------
 // Rate limiting: token buckets in memory, with a bounded number of keys.
 // ---------------------------------------------------------------------------
 
@@ -335,9 +495,10 @@ export function callbackPath(config) {
   return '/lnurlp/' + config.username + '/callback';
 }
 
-// LUD-06 step 3 response, with the LUD-12 `commentAllowed` field.
+// LUD-06 step 3 response, with the LUD-12 `commentAllowed` field and, when
+// this server signs zap receipts, the two NIP-57 fields.
 export function payRequest(config) {
-  return {
+  const body = {
     tag: 'payRequest',
     callback: config.publicBaseUrl + callbackPath(config),
     minSendable: Number(config.minSendableMsat),
@@ -345,6 +506,11 @@ export function payRequest(config) {
     metadata: config.metadata,
     commentAllowed: config.commentAllowed,
   };
+  if (config.nostrPubkey) {
+    body.allowsNostr = true;
+    body.nostrPubkey = config.nostrPubkey;
+  }
+  return body;
 }
 
 export function errorBody(reason) {
@@ -470,6 +636,41 @@ function envRate(env, prefix, defaults) {
   return { capacity, refillPerSecond: perMinute / 60 };
 }
 
+// The relays zap receipts may be sent to. Names only, over TLS: the
+// certificate then ties each connection to the name written here, wherever
+// that name resolves to.
+function envRelays(env, name) {
+  const raw = env[name]?.trim();
+  if (!raw) return [];
+  const relays = [];
+  for (const text of raw.split(/[\s,]+/)) {
+    let url;
+    try {
+      url = new URL(text);
+    } catch {
+      throw new ConfigError(name + ' holds something that is not a URL');
+    }
+    const host = url.hostname;
+    if (
+      url.protocol !== 'wss:' ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      isIPv4(host) ||
+      host.startsWith('[') ||
+      !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)
+    ) {
+      throw new ConfigError(name + ' takes wss:// URLs with a domain name, nothing else');
+    }
+    if (!relays.includes(url.href)) relays.push(url.href);
+  }
+  if (relays.length > MAX_RELAYS) {
+    throw new ConfigError(name + ' takes at most ' + MAX_RELAYS + ' relays');
+  }
+  return relays;
+}
+
 export function loadConfig(env = process.env) {
   const identifier = envText(env, 'LNURL_IDENTIFIER');
   const username = parseIdentifier(identifier);
@@ -496,6 +697,14 @@ export function loadConfig(env = process.env) {
   const port = envInteger(env, 'PORT', 8080, { min: 1, max: 65_535 });
   const statusPort = envInteger(env, 'STATUS_PORT', null, { min: 1, max: 65_535 });
   if (statusPort === port) throw new ConfigError('STATUS_PORT must differ from PORT');
+
+  // Zap receipts: the file that holds their signing key, and where they go.
+  // Without a file, the server does not take zaps at all.
+  const nostrKeyFile = envText(env, 'NOSTR_KEY_FILE', '');
+  const nostrRelays = envRelays(env, 'NOSTR_RELAYS');
+  if (nostrKeyFile && nostrRelays.length === 0) {
+    throw new ConfigError('NOSTR_RELAYS is required with NOSTR_KEY_FILE');
+  }
 
   const metadata = buildMetadata({ identifier, description });
   return {
@@ -544,6 +753,11 @@ export function loadConfig(env = process.env) {
       perClient: envRate(env, 'LOOKUP_RATE_PER_CLIENT', { burst: 30, perMinute: 30 }),
       global: envRate(env, 'LOOKUP_RATE_GLOBAL', { burst: 300, perMinute: 300 }),
     },
+
+    nostrKeyFile,
+    nostrRelays,
+    // Known once the key file is read: see main().
+    nostrPubkey: null,
   };
 }
 
@@ -582,7 +796,9 @@ export class PhoenixdClient {
     this.authorization = 'Basic ' + Buffer.from('lnurl:' + password).toString('base64');
   }
 
-  async request(method, path, form) {
+  // `absent` lists the HTTP statuses that mean "there is no such thing" for
+  // this call, which then returns null.
+  async request(method, path, form, { absent = [] } = {}) {
     const headers = { authorization: this.authorization, accept: 'application/json' };
     // A redirect is never followed: phoenixd has no reason to send this
     // server, or the payer's comment, anywhere else.
@@ -610,6 +826,10 @@ export class PhoenixdClient {
       response = await this.fetch(this.baseUrl + path, init);
     } catch (error) {
       throw failure(error);
+    }
+    if (absent.includes(response.status)) {
+      await response.body?.cancel();
+      return null;
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -651,6 +871,491 @@ export class PhoenixdClient {
     if (typeof body?.chain !== 'string') throw new PhoenixdError('phoenixd sent no chain');
     return body.chain;
   }
+
+  // Whether the invoice with this payment hash was paid, and when. phoenixd
+  // also answers with the preimage, paid or not: it is never read.
+  async getIncomingPayment(paymentHash) {
+    // For a payment hash it does not know, phoenixd 0.9.3 answers 404; its
+    // source reads as if it answered 204.
+    const body = await this.request('GET', '/payments/incoming/' + paymentHash, null, {
+      absent: [204, 404],
+    });
+    if (body === null) return { known: false, paid: false, paidAtSeconds: null };
+    if (body?.paymentHash !== paymentHash) throw new PhoenixdError('phoenixd sent another payment');
+    const paid = body.isPaid === true;
+    const completedAt = Number.isSafeInteger(body.completedAt) ? body.completedAt : null;
+    return {
+      known: true,
+      paid,
+      paidAtSeconds: paid && completedAt !== null ? Math.floor(completedAt / 1000) : null,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Nostr zaps (NIP-57): a zap request comes with the callback, the invoice
+// commits to it, and once the invoice is paid a signed receipt is published.
+// Nothing here is on the path of the money: an invoice is served and paid
+// the same way whether the receipt can be published or not.
+// ---------------------------------------------------------------------------
+
+const ZAP_REQUEST_KIND = 9734;
+const ZAP_RECEIPT_KIND = 9735;
+const HEX_32_BYTES = /^[0-9a-f]{64}$/;
+const HEX_64_BYTES = /^[0-9a-f]{128}$/;
+// kind:pubkey:identifier, the coordinate of an addressable event.
+const EVENT_COORDINATE = /^(0|[1-9]\d{0,9}):[0-9a-f]{64}:/;
+const EVENT_KIND = /^(0|[1-9]\d{0,9})$/;
+
+// A zap request is a few hundred characters long, more with a comment.
+const MAX_ZAP_REQUEST_LENGTH = 4096;
+const MAX_ZAP_TAGS = 64;
+const MAX_RELAYS = 8;
+
+// NIP-01: the id of an event is the hash of this serialisation.
+export function nostrEventId({ pubkey, created_at: createdAt, kind, tags, content }) {
+  return sha256Hex(JSON.stringify([0, pubkey, createdAt, kind, tags, content]));
+}
+
+function onlyTag(tags, name, pattern, { required = false } = {}) {
+  const found = tags.filter((tag) => tag[0] === name);
+  if (found.length > 1) throw new LnurlError('the zap request has more than one "' + name + '" tag');
+  if (found.length === 0) {
+    if (required) throw new LnurlError('the zap request has no "' + name + '" tag');
+    return null;
+  }
+  const value = found[0][1];
+  if (typeof value !== 'string' || !pattern.test(value)) {
+    throw new LnurlError('the zap request has an invalid "' + name + '" tag');
+  }
+  return value;
+}
+
+// The names of the members of a JSON object, as often as they are written.
+// `text` is valid JSON whose value is an object.
+function memberNames(text) {
+  const names = [];
+  let depth = 0;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (character === '{' || character === '[') depth += 1;
+    else if (character === '}' || character === ']') depth -= 1;
+    else if (character === '"') {
+      const start = index;
+      for (index += 1; text[index] !== '"'; index++) {
+        if (text[index] === '\\') index += 1;
+      }
+      if (depth !== 1) continue;
+      // Directly inside the object, a string before a colon is a name.
+      let next = index + 1;
+      while (/\s/.test(text[next] ?? '')) next += 1;
+      if (text[next] === ':') names.push(JSON.parse(text.slice(start, index + 1)));
+    }
+  }
+  return names;
+}
+
+// Validates a zap request as NIP-57 appendix D asks, all but its signature:
+// see zapSignatureIsValid. `raw` is the JSON text exactly as the payer sent it.
+export function parseZapRequest(raw, { amountMsat, nostrPubkey }) {
+  if (raw.length > MAX_ZAP_REQUEST_LENGTH) throw new LnurlError('the zap request is too long');
+  let event;
+  try {
+    event = JSON.parse(raw);
+  } catch {
+    throw new LnurlError('the zap request is not valid JSON');
+  }
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) {
+    throw new LnurlError('the zap request is not an event');
+  }
+  // The receipt carries this text as it is, and each reader parses it again:
+  // a field written twice would let two readers see two different events,
+  // one of them never checked here.
+  const names = memberNames(raw);
+  if (new Set(names).size !== names.length) {
+    throw new LnurlError('the zap request has a field written twice');
+  }
+  const { id, pubkey, created_at: createdAt, kind, tags, content, sig } = event;
+  if (kind !== ZAP_REQUEST_KIND) throw new LnurlError('the zap request must be of kind 9734');
+  if (
+    typeof id !== 'string' ||
+    !HEX_32_BYTES.test(id) ||
+    typeof pubkey !== 'string' ||
+    !HEX_32_BYTES.test(pubkey) ||
+    typeof sig !== 'string' ||
+    !HEX_64_BYTES.test(sig) ||
+    !Number.isSafeInteger(createdAt) ||
+    createdAt < 0 ||
+    typeof content !== 'string'
+  ) {
+    throw new LnurlError('the zap request is not a signed event');
+  }
+  if (!Array.isArray(tags) || tags.length === 0) throw new LnurlError('the zap request has no tags');
+  if (tags.length > MAX_ZAP_TAGS) throw new LnurlError('the zap request has too many tags');
+  for (const tag of tags) {
+    if (!Array.isArray(tag) || tag.length === 0 || tag.some((value) => typeof value !== 'string')) {
+      throw new LnurlError('the zap request has an invalid tag');
+    }
+  }
+
+  const recipient = onlyTag(tags, 'p', HEX_32_BYTES, { required: true });
+  const zappedEvent = onlyTag(tags, 'e', HEX_32_BYTES);
+  const coordinate = onlyTag(tags, 'a', EVENT_COORDINATE);
+  // NIP-57 sets no rule for this one, and wallets do send it twice: the
+  // first that names a kind is kept, and none is a reason to refuse.
+  const zappedKind = tags.find((tag) => tag[0] === 'k' && EVENT_KIND.test(tag[1] ?? ''))?.[1] ?? null;
+  const receiptKey = onlyTag(tags, 'P', HEX_32_BYTES);
+  if (receiptKey !== null && receiptKey !== nostrPubkey) {
+    throw new LnurlError('the zap request names another receipt key');
+  }
+  const amount = onlyTag(tags, 'amount', /^\d{1,19}$/);
+  if (amount !== null && amount !== String(amountMsat)) {
+    throw new LnurlError('the zap request amount differs from "amount"');
+  }
+  const relays = tags.filter((tag) => tag[0] === 'relays').flatMap((tag) => tag.slice(1));
+
+  if (nostrEventId(event) !== id) throw new LnurlError('the zap request id does not match');
+  return { raw, id, pubkey, sig, content, recipient, zappedEvent, coordinate, zappedKind, relays };
+}
+
+// The costly check, kept apart so that it runs last and only as often as
+// invoices are created.
+export function zapSignatureIsValid(zap) {
+  return schnorrVerify(
+    Buffer.from(zap.pubkey, 'hex'),
+    Buffer.from(zap.id, 'hex'),
+    Buffer.from(zap.sig, 'hex'),
+  );
+}
+
+// Reads the zap request of a callback, if there is one. Null without one.
+export function readZapRequest(query, options) {
+  const candidates = zapRequestCandidates(query);
+  if (candidates === null) return null;
+  let failure;
+  for (const candidate of candidates) {
+    try {
+      return parseZapRequest(candidate, options);
+    } catch (error) {
+      if (!(error instanceof LnurlError)) throw error;
+      failure ??= error;
+    }
+  }
+  throw failure;
+}
+
+// The value of the `nostr` query parameter, as the payer encoded it. A plus
+// sign is ambiguous: some clients mean a space, others the sign itself. Both
+// readings are returned; only one can carry a valid event id.
+export function zapRequestCandidates(query) {
+  const values = [];
+  for (const part of query.split('&')) {
+    if (part.startsWith('nostr=')) values.push(part.slice('nostr='.length));
+  }
+  if (values.length === 0) return null;
+  if (values.length > 1) throw new LnurlError('"nostr" was given more than once');
+  const candidates = [];
+  for (const encoded of new Set([values[0], values[0].replaceAll('+', '%20')])) {
+    try {
+      candidates.push(decodeURIComponent(encoded));
+    } catch {
+      throw new LnurlError('"nostr" is not URI-encoded');
+    }
+  }
+  return candidates;
+}
+
+// NIP-57 appendix E. The preimage is left out: phoenixd knows it before the
+// invoice is paid, and nothing but a bug could come from handling it here.
+export function buildZapReceipt({ zap, invoice, paidAtSeconds, secretKey, auxRand }) {
+  const pubkey = schnorrPublicKey(secretKey).toString('hex');
+  const tags = [['p', zap.recipient]];
+  if (zap.zappedEvent !== null) tags.push(['e', zap.zappedEvent]);
+  if (zap.coordinate !== null) tags.push(['a', zap.coordinate]);
+  if (zap.zappedKind !== null) tags.push(['k', zap.zappedKind]);
+  tags.push(['P', zap.pubkey], ['bolt11', invoice], ['description', zap.raw]);
+  const event = { pubkey, created_at: paidAtSeconds, kind: ZAP_RECEIPT_KIND, tags, content: '' };
+  event.id = nostrEventId(event);
+  event.sig = schnorrSign(secretKey, Buffer.from(event.id, 'hex'), auxRand).toString('hex');
+  return event;
+}
+
+export class NostrKeyError extends Error {}
+
+function readNostrKey(path) {
+  let text;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new NostrKeyError('cannot read the Nostr key file (' + error.code + ')');
+  }
+  const hex = text.trim();
+  if (!HEX_32_BYTES.test(hex)) throw new NostrKeyError('the Nostr key file does not hold a key');
+  const key = Buffer.from(hex, 'hex');
+  try {
+    schnorrPublicKey(key);
+  } catch {
+    throw new NostrKeyError('the Nostr key file does not hold a key');
+  }
+  return key;
+}
+
+// The key that signs the receipts: read from `path`, or created there the
+// first time, readable by this user only. An existing file is never replaced.
+export function loadNostrKey(path) {
+  const existing = readNostrKey(path);
+  if (existing !== null) return existing;
+
+  let key;
+  for (;;) {
+    key = randomBytes(32);
+    try {
+      schnorrPublicKey(key);
+      break;
+    } catch {
+      // Out of range: about one draw in 2^128.
+    }
+  }
+  // Written in full beside the final name, then linked: a crash never leaves
+  // half a key, and a key that appeared in the meantime is kept. The draft
+  // is always a new file: whatever bears its name is removed first, and
+  // never written through.
+  const draft = path + '.new';
+  try {
+    try {
+      unlinkSync(draft);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const file = openSync(draft, 'wx', 0o600);
+    try {
+      writeSync(file, key.toString('hex') + '\n');
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    try {
+      linkSync(draft, path);
+    } finally {
+      unlinkSync(draft);
+    }
+  } catch (error) {
+    if (error.code === 'EEXIST') {
+      const winner = readNostrKey(path);
+      if (winner !== null) return winner;
+    }
+    throw new NostrKeyError('cannot create the Nostr key file (' + error.code + ')');
+  }
+  return key;
+}
+
+// A relay as "host/path", to compare what a zap request names with the
+// relays of the configuration. Null for anything but a wss:// URL.
+export function relayKey(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'wss:' || url.username || url.password) return null;
+  return url.host + url.pathname.replace(/\/+$/, '');
+}
+
+const RELAY_TIMEOUT_MS = 5000;
+const MAX_RELAY_MESSAGES = 5;
+const MAX_RELAY_MESSAGE_LENGTH = 4096;
+
+// Sends one event to one relay. Resolves to true if the relay says it took
+// it, to false in every other case, and never rejects.
+export function publishToRelay(url, event, { timeoutMs = RELAY_TIMEOUT_MS, WebSocketImpl = WebSocket } = {}) {
+  return new Promise((resolve) => {
+    let socket = null;
+    let settled = false;
+    let messages = 0;
+    const finish = (accepted) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        socket?.close();
+      } catch {
+        // Already closed.
+      }
+      resolve(accepted);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    try {
+      socket = new WebSocketImpl(url);
+    } catch {
+      finish(false);
+      return;
+    }
+    socket.addEventListener('open', () => {
+      try {
+        socket.send(JSON.stringify(['EVENT', event]));
+      } catch {
+        finish(false);
+      }
+    });
+    socket.addEventListener('message', (message) => {
+      messages += 1;
+      const { data } = message;
+      if (typeof data !== 'string' || data.length > MAX_RELAY_MESSAGE_LENGTH) return finish(false);
+      let answer;
+      try {
+        answer = JSON.parse(data);
+      } catch {
+        return finish(false);
+      }
+      // A relay may greet or ask for authentication first: wait for the
+      // answer about this event, but not for long.
+      if (Array.isArray(answer) && answer[0] === 'OK' && answer[1] === event.id) {
+        return finish(answer[2] === true);
+      }
+      if (messages >= MAX_RELAY_MESSAGES) finish(false);
+    });
+    socket.addEventListener('error', () => finish(false));
+    socket.addEventListener('close', () => finish(false));
+  });
+}
+
+// Seconds between two looks at an invoice, from the moment it is handed out:
+// wallets pay a zap at once, or not at all.
+const ZAP_POLL_DELAYS_SECONDS = [2, 2, 3, 5, 5, 10, 15, 30];
+const ZAP_POLL_LAST_DELAY_SECONDS = 60;
+const ZAP_POLLS_PER_TICK = 8;
+const MAX_PENDING_ZAPS = 256;
+
+// Remembers the zap requests whose invoice is not paid yet, asks phoenixd
+// about them one at a time, and publishes a receipt for each one paid. All
+// of it lives in memory: after a restart the pending zaps get no receipt.
+export class ZapTracker {
+  constructor({
+    phoenixd,
+    secretKey,
+    relays,
+    log = () => {},
+    clock = Date.now,
+    publish = publishToRelay,
+    maxPending = MAX_PENDING_ZAPS,
+  }) {
+    this.phoenixd = phoenixd;
+    this.secretKey = secretKey;
+    this.publicKey = schnorrPublicKey(secretKey).toString('hex');
+    this.relays = relays;
+    this.relayKeys = new Map();
+    for (const url of relays) {
+      const key = relayKey(url);
+      if (key !== null) this.relayKeys.set(key, url);
+    }
+    this.log = log;
+    this.clock = clock;
+    this.publish = publish;
+    this.maxPending = maxPending;
+    this.pending = new Map();
+    this.busy = false;
+    this.timer = null;
+  }
+
+  register({ paymentHash, invoice, zap, expiresAtMs }) {
+    // The oldest goes first when full: it is the least likely to be paid.
+    if (!this.pending.has(paymentHash) && this.pending.size >= this.maxPending) {
+      this.pending.delete(this.pending.keys().next().value);
+    }
+    this.pending.set(paymentHash, {
+      invoice,
+      zap,
+      expiresAtMs,
+      polls: 0,
+      dueAtMs: this.clock() + ZAP_POLL_DELAYS_SECONDS[0] * 1000,
+    });
+  }
+
+  // The relays of the configuration that the zap request names; all of them
+  // when it names none of them. A payer never chooses where this server
+  // connects to.
+  targets(zap) {
+    const named = new Set();
+    for (const relay of zap.relays) {
+      const key = relayKey(relay);
+      if (key !== null && this.relayKeys.has(key)) named.add(this.relayKeys.get(key));
+    }
+    return named.size > 0 ? [...named] : this.relays;
+  }
+
+  async tick() {
+    if (this.busy) return;
+    this.busy = true;
+    try {
+      const now = this.clock();
+      const due = [];
+      for (const [paymentHash, entry] of this.pending) {
+        if (entry.dueAtMs <= now) due.push([paymentHash, entry]);
+        if (due.length >= ZAP_POLLS_PER_TICK) break;
+      }
+      for (const [paymentHash, entry] of due) await this.look(paymentHash, entry);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  async look(paymentHash, entry) {
+    let payment;
+    try {
+      payment = await this.phoenixd.getIncomingPayment(paymentHash);
+    } catch {
+      payment = null;
+    }
+    if (payment?.paid) {
+      this.pending.delete(paymentHash);
+      await this.receipt(entry, payment.paidAtSeconds ?? Math.floor(this.clock() / 1000));
+      return;
+    }
+    // One look after the expiry, for a payment that landed at the last second.
+    if (this.clock() > entry.expiresAtMs) {
+      this.pending.delete(paymentHash);
+      return;
+    }
+    const delay = ZAP_POLL_DELAYS_SECONDS[entry.polls + 1] ?? ZAP_POLL_LAST_DELAY_SECONDS;
+    entry.polls += 1;
+    entry.dueAtMs = this.clock() + delay * 1000;
+  }
+
+  async receipt(entry, paidAtSeconds) {
+    try {
+      const event = buildZapReceipt({
+        zap: entry.zap,
+        invoice: entry.invoice,
+        paidAtSeconds,
+        secretKey: this.secretKey,
+      });
+      const targets = this.targets(entry.zap);
+      const results = await Promise.all(targets.map((url) => this.publish(url, event)));
+      // Neither the payer nor the event is named: counts only.
+      this.log({
+        event: 'zap-receipt',
+        relays: targets.length,
+        accepted: results.filter((accepted) => accepted === true).length,
+      });
+    } catch (error) {
+      this.log({ event: 'zap-receipt-failed', error: error.message });
+    }
+  }
+
+  start(intervalMs = 1000) {
+    if (this.timer !== null) return;
+    this.timer = setInterval(() => {
+      this.tick().catch((error) => this.log({ event: 'zap-tick-failed', error: error.message }));
+    }, intervalMs);
+    this.timer.unref();
+  }
+
+  stop() {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -658,8 +1363,9 @@ export class PhoenixdClient {
 // ---------------------------------------------------------------------------
 
 // A comment of 255 four-byte characters is 3060 characters once
-// percent-encoded; the whole request line stays under maxHeaderSize.
-const MAX_URL_LENGTH = 4096;
+// percent-encoded, and a zap request comes on top of it; the whole request
+// line stays under maxHeaderSize.
+const MAX_URL_LENGTH = 8192;
 
 const BASE_HEADERS = {
   'content-type': 'application/json; charset=utf-8',
@@ -682,13 +1388,15 @@ function cleanComment(comment) {
 }
 
 // `invoices: false` leaves out the callback: the handler then serves the pay
-// request alone and never calls phoenixd.
+// request alone and never calls phoenixd. `zaps` is the ZapTracker that
+// takes the zap requests; without it, a callback is a plain LNURL payment.
 export function createHandler({
   config,
   phoenixd,
   log = () => {},
   clock = Date.now,
   invoices = true,
+  zaps = null,
 }) {
   const lookupRoute = lookupPath(config);
   const callbackRoute = invoices ? callbackPath(config) : null;
@@ -719,23 +1427,35 @@ export function createHandler({
     });
   }
 
-  async function callback(request, response, params, entry) {
+  async function callback(request, response, rawQuery, entry) {
     const client = clientOf(request);
     const clientLimit = invoiceLimiter.checkClient(client);
     if (!clientLimit.allowed) return refuse(request, response, clientLimit);
 
     let query;
+    let zap = null;
     try {
-      query = parseCallbackQuery(params, config);
+      query = parseCallbackQuery(new URLSearchParams(rawQuery), config);
+      if (zaps !== null) {
+        zap = readZapRequest(rawQuery, {
+          amountMsat: query.amountMsat,
+          nostrPubkey: zaps.publicKey,
+        });
+      }
     } catch (error) {
       if (error instanceof LnurlError) {
         return send(request, response, error.httpStatus, errorBody(error.reason));
       }
       throw error;
     }
-    const comment = query.comment === null ? '' : cleanComment(query.comment);
+    // The message of a zap travels in the zap request itself.
+    let comment = query.comment === null ? '' : cleanComment(query.comment);
+    if (comment === '' && zap !== null && config.commentAllowed > 0) {
+      comment = cleanComment([...zap.content].slice(0, config.commentAllowed).join(''));
+    }
     entry.amountSat = Number(query.amountSat);
     entry.comment = comment !== '';
+    if (zap !== null) entry.zap = true;
 
     // Only a request that will reach phoenixd spends the shared budget:
     // neither malformed ones nor those turned away for being too many at
@@ -747,24 +1467,39 @@ export function createHandler({
     }
     const globalLimit = invoiceLimiter.checkGlobal(client);
     if (!globalLimit.allowed) return refuse(request, response, globalLimit);
+    // Checked here, under the shared budget: no flood of requests can make
+    // this server check more signatures than it may create invoices.
+    if (zap !== null && !zapSignatureIsValid(zap)) {
+      return send(request, response, 400, errorBody('the zap request signature is not valid'));
+    }
 
+    // NIP-57: the invoice of a zap commits to the zap request, and to it alone.
+    const description = zap === null ? config.metadata : zap.raw;
     pendingInvoices += 1;
     try {
       const invoice = await phoenixd.createInvoice({
         amountSat: query.amountSat,
-        descriptionHash: config.metadataHash,
+        descriptionHash: zap === null ? config.metadataHash : sha256Hex(description),
         expirySeconds: config.invoiceExpirySeconds,
         // phoenixd keeps the comment with the payment, as its external id.
         externalId: comment,
       });
       // Never hand out an invoice the wallet would refuse, or one for
       // another network or amount.
-      assertInvoiceMatches(invoice, {
+      const decoded = assertInvoiceMatches(invoice, {
         networks: config.invoiceNetworks,
         amountMsat: query.amountMsat,
-        metadata: config.metadata,
+        metadata: description,
         nowSeconds: clock() / 1000,
       });
+      if (zap !== null) {
+        zaps.register({
+          paymentHash: decoded.paymentHash,
+          invoice,
+          zap,
+          expiresAtMs: (decoded.timestamp + decoded.expirySeconds) * 1000,
+        });
+      }
       return send(request, response, 200, { pr: invoice, routes: [] });
     } catch (error) {
       entry.error = error.message;
@@ -798,8 +1533,8 @@ export function createHandler({
     }
     if (path === callbackRoute) {
       entry.route = 'callback';
-      const params = new URLSearchParams(queryStart === -1 ? '' : request.url.slice(queryStart + 1));
-      return callback(request, response, params, entry);
+      const rawQuery = queryStart === -1 ? '' : request.url.slice(queryStart + 1);
+      return callback(request, response, rawQuery, entry);
     }
     return send(request, response, 404, errorBody('Not found'));
   }
@@ -832,8 +1567,8 @@ export function createHttpServer({ role = 'lnurl', ...options }) {
   const serving = role === 'lnurl';
   const server = createServer(
     {
-      // No route reads a body or needs large headers.
-      maxHeaderSize: 8192,
+      // No route reads a body: the URL and the headers a proxy adds.
+      maxHeaderSize: 2 * MAX_URL_LENGTH,
       headersTimeout: 10_000,
       requestTimeout: 15_000,
       connectionsCheckingInterval: 5_000,
@@ -952,12 +1687,36 @@ function main() {
     password: config.phoenixdPassword,
     timeoutMs: config.phoenixdTimeoutMs,
   });
+  // Zap receipts are an extra: whatever goes wrong with their key, payments
+  // are still taken, as plain LNURL ones.
+  let zaps = null;
+  if (config.nostrKeyFile) {
+    try {
+      zaps = new ZapTracker({
+        phoenixd,
+        secretKey: loadNostrKey(config.nostrKeyFile),
+        relays: config.nostrRelays,
+        log: logLine,
+      });
+    } catch (error) {
+      logLine({
+        event: 'nostr-disabled',
+        error: error instanceof NostrKeyError ? error.message : 'unexpected failure',
+      });
+    }
+  }
+  // Announced only once the key is there to sign with.
+  if (zaps !== null) {
+    config = { ...config, nostrPubkey: zaps.publicKey };
+    logLine({ event: 'nostr-enabled', pubkey: zaps.publicKey, relays: config.nostrRelays.length });
+    zaps.start();
+  }
   const listeners = [
     {
       role: 'lnurl',
       port: config.port,
       address: config.bindAddress,
-      server: createHttpServer({ config, phoenixd, log: logLine }),
+      server: createHttpServer({ config, phoenixd, zaps, log: logLine }),
     },
   ];
   if (config.statusPort !== null) {
@@ -996,6 +1755,7 @@ function main() {
       if (stopped) return;
       stopped = true;
       stopping.abort();
+      zaps?.stop();
       closeGracefully(
         listeners.map(({ server }) => server),
         STOP_GRACE_MS,

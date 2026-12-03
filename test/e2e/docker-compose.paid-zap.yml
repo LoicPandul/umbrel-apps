@@ -1,0 +1,18 @@
+# Third layer of the end-to-end run, for the one thing no test can do on a
+# real network without funds: an invoice that gets paid. A stand-in takes the
+# place of phoenixd, at its address on its private network.
+# Used by test/e2e/testnet.sh on top of docker-compose.testnet.yml.
+
+services:
+  phoenixd:
+    image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
+    init: true
+    user: "1000:1000"
+    read_only: true
+    entrypoint: ["node", "/test/e2e/phoenixd-stand-in.mjs"]
+    # The amount, in sats, of the invoices that get paid.
+    command: !override ["21"]
+    environment:
+      PASSWORD: ${APP_SEED}
+    volumes: !override
+      - ${E2E_TEST_DIR}:/test:ro

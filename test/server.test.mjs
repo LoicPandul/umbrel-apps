@@ -300,7 +300,7 @@ test('the callback accepts GET only, the other paths GET and HEAD', async () => 
 
 test('an oversized URL is refused', async () => {
   const { base } = await start();
-  const response = await get(base + '/lnurlp/sats/callback?amount=1000&x=' + 'a'.repeat(5000));
+  const response = await get(base + '/lnurlp/sats/callback?amount=1000&x=' + 'a'.repeat(9000));
   assert.equal(response.status, 414);
   assert.equal(phoenixd.calls.length, 0);
 });

@@ -2,7 +2,8 @@ services:
   app_proxy:
     environment:
       APP_HOST: pandul-lightning-address_lnurl_1
-      APP_PORT: 8080
+      # The listener that shows the pay request and creates no invoice.
+      APP_PORT: 8081
 
   phoenixd:
     image: acinq/phoenixd:0.9.3@sha256:f5cbe046104b430052438668b2383416fe1df3c1d808fea1eb76dc139144a32b
@@ -18,6 +19,16 @@ services:
     command:
       - --http-password-limited-access
       - ${APP_SEED}
+      # How much inbound liquidity is bought at a time and what it may cost,
+      # written out so that a new version cannot change them unnoticed. The
+      # mining fee cap is half of phoenixd's own: above it, a payment that
+      # needs new liquidity is refused rather than paid for.
+      - --auto-liquidity
+      - 2m
+      - --max-mining-fee
+      - "10000"
+      - --max-fee-credit
+      - 50k
     # Kept off the network that all Umbrel apps share: only the LNURL server
     # can reach the API.
     networks:
@@ -33,6 +44,7 @@ services:
     restart: on-failure
     stop_grace_period: 15s
     read_only: true
+    mem_limit: 256m
     cap_drop:
       - ALL
     security_opt:
@@ -46,26 +58,72 @@ services:
       LNURL_DESCRIPTION: Sats for pandul.fr
       LNURL_MIN_SENDABLE_SAT: 1
       LNURL_MAX_SENDABLE_SAT: 2000000
-      # A fixed address rather than a name: on the shared network, any app
-      # can answer to any name.
+      # Fixed addresses rather than names, on networks private to the app.
       PHOENIXD_URL: http://10.47.83.2:9740
       PHOENIXD_PASSWORD: ${APP_SEED}
       PHOENIXD_CHAIN: mainnet
-      # The tunnel is the only way in from the Internet and sets this header.
+      # Invoices are created for the tunnel alone, on the network it shares
+      # with this server.
+      BIND_ADDRESS: 10.47.83.11
+      ALLOWED_PEER: 10.47.83.10
+      # The tunnel sets this header on every request it carries.
       CLIENT_IP_HEADER: cf-connecting-ip
+      # How many invoices can be asked for, by one client and in all: the
+      # node keeps every invoice it creates, paid or not.
+      INVOICE_RATE_PER_CLIENT_BURST: 10
+      INVOICE_RATE_PER_CLIENT_PER_MINUTE: 3
+      INVOICE_RATE_GLOBAL_BURST: 60
+      INVOICE_RATE_GLOBAL_PER_MINUTE: 6
+      # What the app shows on the device: the pay request, never an invoice.
+      STATUS_PORT: 8081
     networks:
       default:
-        aliases:
-          # Container names have underscores, which are not valid in hostnames.
-          - pandul-lightning-address-lnurl
       phoenixd:
         ipv4_address: 10.47.83.3
+      tunnel:
+        ipv4_address: 10.47.83.11
     volumes:
       - ${APP_DATA_DIR}/lnurl-server.mjs:/app/lnurl-server.mjs:ro
 
+  # The way in from the Internet: an outbound connection, no port opened on
+  # the device or on the router.
+  tunnel:
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    user: "1000:1000"
+    restart: on-failure
+    read_only: true
+    mem_limit: 256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The token is read from a file of the app data, which only this
+    # container mounts. Until the file is there, the container stops and is
+    # started again.
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --metrics
+      - 127.0.0.1:20241
+      - --management-diagnostics=false
+      - run
+      - --token-file
+      - /tunnel/token
+    # Kept off the network that all Umbrel apps share as well.
+    networks:
+      tunnel:
+        ipv4_address: 10.47.83.10
+    volumes:
+      - ${APP_DATA_DIR}/data/tunnel:/tunnel:ro
+
 networks:
-  # Private to this app. Not internal: phoenixd needs the Internet.
+  # Both are private to this app. Neither is internal: phoenixd and the tunnel
+  # need the Internet.
   phoenixd:
     ipam:
       config:
         - subnet: 10.47.83.0/29
+  tunnel:
+    ipam:
+      config:
+        - subnet: 10.47.83.8/29

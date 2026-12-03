@@ -1,14 +1,15 @@
-// Checks a running stack from the outside: a full LNURL-pay exchange, the
-// invoice decoded by phoenixd itself, and no way to reach the phoenixd API.
+// Checks a running stack from the outside: a full LNURL-pay exchange through
+// the stand-in of the tunnel, the invoice decoded by phoenixd itself, and what
+// can and cannot be reached from each network.
 //
-// Usage: node test/e2e/check.mjs <lnurl-server-url> <compose-project>
+// Usage: node test/e2e/check.mjs <public-url> <compose-project> <app-compose-file>
 
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
 import { decodeInvoice, sha256Hex } from '../helpers/load-server.mjs';
 
-const [base, project] = process.argv.slice(2);
+const [base, project, appCompose] = process.argv.slice(2);
 const AMOUNT_MSAT = 21_000;
 const COMMENT = 'e2e test';
 // phoenixd opens its API once connected to its peers.
@@ -53,6 +54,15 @@ async function waitFor(label, attempt) {
   }
   throw new Error(label + ' timed out: ' + JSON.stringify(last?.reason ?? last));
 }
+
+// The app's compose file as Docker reads it, without the overrides of this run.
+const app = JSON.parse(
+  execFileSync('docker', ['compose', '--file', appCompose, '--file', '-', 'config', '--format', 'json'], {
+    encoding: 'utf8',
+    input: 'services:\n  app_proxy: !reset null\n',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }),
+).services;
 
 // 1. LUD-16 lookup.
 const lookup = await waitFor('lookup', async () => {
@@ -103,17 +113,19 @@ assert.equal(decoded.descriptionHash, sha256Hex(lookup.metadata));
 assert.equal(decoded.expirySeconds, invoice.expirySeconds);
 step('phoenixd decodes it: chain=' + decoded.chain + ' amount=' + decoded.amount + ' msat');
 
-const pending = JSON.parse(
-  docker('exec', phoenixd, '/phoenix/phoenix-cli', 'listincomingpayments', '--all', 'true', '--externalId', COMMENT),
-);
+const invoicesOfThisRun = () =>
+  JSON.parse(
+    docker('exec', phoenixd, '/phoenix/phoenix-cli', 'listincomingpayments', '--all', 'true', '--externalId', COMMENT),
+  );
+const pending = invoicesOfThisRun();
 assert.equal(pending.length, 1);
 assert.equal(pending[0].paymentHash, invoice.paymentHash);
 assert.equal(pending[0].externalId, COMMENT);
 assert.equal(pending[0].isPaid, false);
 step('phoenixd lists it as unpaid, with the comment as external id');
 
-// 5. Nothing but the two LNURL routes answers, and the phoenixd API has no
-// published port.
+// 5. Nothing but the two LNURL routes answers, and neither phoenixd nor the
+// LNURL server has a published port.
 for (const path of ['/', '/getinfo', '/getbalance', '/createinvoice', '/payments/incoming', '/payinvoice']) {
   const { status, body } = await getJson(path);
   assert.equal(status, 404, path);
@@ -121,22 +133,32 @@ for (const path of ['/', '/getinfo', '/getbalance', '/createinvoice', '/payments
 }
 const refused = await fetch(base + callback.pathname + '?amount=1000', { method: 'POST' });
 assert.equal(refused.status, 405);
-const published = docker('port', phoenixd).trim();
-assert.equal(published, '', 'phoenixd publishes a port: ' + published);
-step('no other route answers, and phoenixd publishes no port');
-
-// 6. phoenixd sits on the app's private network only: the LNURL container
-// reaches its API, a container on the network shared with other apps does not.
 const lnurl = container('lnurl');
-const inspect = JSON.parse(docker('inspect', lnurl))[0];
-const phoenixdNetworks = JSON.parse(docker('inspect', phoenixd))[0].NetworkSettings.Networks;
+for (const [name, id] of [['phoenixd', phoenixd], ['lnurl', lnurl]]) {
+  const published = docker('port', id).trim();
+  assert.equal(published, '', name + ' publishes a port: ' + published);
+}
+step('no other route answers; phoenixd and the LNURL server publish no port');
+
+// 6. phoenixd sits on its private network only: the LNURL container reaches
+// its API, a container on the network shared with other apps does not.
+const tunnel = container('tunnel');
+const inspected = (id) => JSON.parse(docker('inspect', id))[0];
+const inspect = inspected(lnurl);
+const phoenixdInspect = inspected(phoenixd);
+const tunnelInspect = inspected(tunnel);
+const networksOf = (details) => details.NetworkSettings.Networks;
 const privateNetwork = project + '_phoenixd';
+const tunnelNetwork = project + '_tunnel';
 const sharedNetwork = project + '_default';
-assert.deepEqual(Object.keys(phoenixdNetworks), [privateNetwork]);
-assert.deepEqual(Object.keys(inspect.NetworkSettings.Networks).sort(), [sharedNetwork, privateNetwork].sort());
-const phoenixdAddress = phoenixdNetworks[privateNetwork].IPAddress;
-const phoenixdUrl = inspect.Config.Env.find((entry) => entry.startsWith('PHOENIXD_URL=')).split('=')[1];
-assert.equal(phoenixdUrl, 'http://' + phoenixdAddress + ':9740');
+assert.deepEqual(Object.keys(networksOf(phoenixdInspect)), [privateNetwork]);
+assert.deepEqual(Object.keys(networksOf(tunnelInspect)), [tunnelNetwork]);
+assert.deepEqual(Object.keys(networksOf(inspect)).sort(), [sharedNetwork, privateNetwork, tunnelNetwork].sort());
+const environment = Object.fromEntries(
+  inspect.Config.Env.map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]),
+);
+const phoenixdAddress = networksOf(phoenixdInspect)[privateNetwork].IPAddress;
+assert.equal(environment.PHOENIXD_URL, 'http://' + phoenixdAddress + ':9740');
 const connect =
   'const socket = require("node:net").connect({ host: process.argv[1], port: 9740, timeout: 4000 });' +
   'const end = (word) => { console.log(word); socket.destroy(); };' +
@@ -148,15 +170,69 @@ const outsider = docker(
   'run', '--rm', '--network', sharedNetwork, '--entrypoint', 'node', inspect.Config.Image, '-e', connect, phoenixdAddress,
 ).trim();
 assert.equal(outsider, 'closed', 'the phoenixd API answers on the shared network');
-step('phoenixd is on the private network only; its API is closed to the shared network');
+step('phoenixd is on its private network only; its API is closed to the shared network');
 
-// 7. The LNURL container runs unprivileged on a read-only file system.
-assert.equal(inspect.Config.User, '1000:1000');
-assert.equal(inspect.HostConfig.ReadonlyRootfs, true);
-assert.deepEqual(inspect.HostConfig.CapDrop, ['ALL']);
-step('the LNURL container runs as 1000:1000, read-only, without capabilities');
+// 7. phoenixd runs with the options of the app, on the test chain.
+assert.deepEqual(phoenixdInspect.Config.Cmd, ['--chain', 'testnet', ...app.phoenixd.command]);
+step('phoenixd runs with the app options: ' + app.phoenixd.command.slice(2).join(' '));
 
-// 8. The start-up probe reports phoenixd on the expected chain. It retries
+// 8. Invoices are for the tunnel alone. From the network shared with other
+// apps, the invoice listener cannot be reached at either of its addresses;
+// from the tunnel's own network, any other address is turned away.
+const get =
+  'fetch(process.argv[1], { signal: AbortSignal.timeout(4000) })' +
+  '.then(async (answer) => console.log(answer.status + " " + (await answer.text())), () => console.log("closed"));';
+const from = (network, url) =>
+  docker('run', '--rm', '--network', network, '--entrypoint', 'node', inspect.Config.Image, '-e', get, url).trim();
+const sharedSide = networksOf(inspect)[sharedNetwork].IPAddress;
+const tunnelSide = networksOf(inspect)[tunnelNetwork].IPAddress;
+const invoicePort = environment.PORT ?? '8080';
+assert.equal(environment.BIND_ADDRESS, tunnelSide);
+assert.equal(environment.ALLOWED_PEER, networksOf(tunnelInspect)[tunnelNetwork].IPAddress);
+assert.equal(from(sharedNetwork, 'http://' + sharedSide + ':' + invoicePort + callback.pathname + query), 'closed');
+assert.equal(from(sharedNetwork, 'http://' + tunnelSide + ':' + invoicePort + callback.pathname + query), 'closed');
+assert.equal(from(tunnelNetwork, 'http://' + tunnelSide + ':' + invoicePort + callback.pathname + query), 'closed');
+step('the invoice listener answers the tunnel only: closed to the shared network and to its own');
+
+// 9. What the app shows on the device: the pay request, and no invoice.
+const statusBase = 'http://' + sharedSide + ':' + environment.STATUS_PORT;
+const shown = from(sharedNetwork, statusBase + '/.well-known/lnurlp/sats');
+assert.equal(shown.slice(0, 4), '200 ');
+assert.deepEqual(JSON.parse(shown.slice(4)), lookup);
+assert.match(from(sharedNetwork, statusBase + callback.pathname + query), /^404 /);
+assert.equal(invoicesOfThisRun().length, 1, 'an invoice was created from the shared network');
+step('the status listener shows the same pay request and creates no invoice');
+
+// 10. Every container runs without capabilities; the two that face a network
+// other than phoenixd's run as 1000:1000 on a read-only file system.
+for (const [name, details] of [['phoenixd', phoenixdInspect], ['lnurl', inspect], ['tunnel', tunnelInspect]]) {
+  assert.deepEqual(details.HostConfig.CapDrop, ['ALL'], name);
+  assert.deepEqual(details.HostConfig.SecurityOpt, ['no-new-privileges:true'], name);
+  assert.equal(details.HostConfig.Privileged, false, name);
+}
+for (const [name, details] of [['lnurl', inspect], ['tunnel', tunnelInspect]]) {
+  assert.equal(details.Config.User, '1000:1000', name);
+  assert.equal(details.HostConfig.ReadonlyRootfs, true, name);
+}
+step('no container has capabilities; LNURL server and tunnel run as 1000:1000, read-only');
+
+// 11. The connector the app ships takes the app's command line: started with
+// no network and no token, it stops on the missing token, not on an option.
+const connector = spawnSync(
+  'docker',
+  [
+    'run', '--rm', '--network', 'none', '--user', app.tunnel.user, '--read-only', '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges:true', app.tunnel.image, ...app.tunnel.command,
+  ],
+  { encoding: 'utf8' },
+);
+const said = connector.stdout + connector.stderr;
+assert.notEqual(connector.status, 0);
+assert.match(said, /Failed to read token file: open \/tunnel\/token: no such file or directory/);
+assert.doesNotMatch(said, /flag provided but not defined|Incorrect Usage/);
+step('the connector image accepts the app command line and waits for its token');
+
+// 12. The start-up probe reports phoenixd on the expected chain. It retries
 // every 15 seconds, so the line may come after the checks above.
 const logs = await waitFor('start-up probe', async () => {
   const text = docker('logs', lnurl);
@@ -166,8 +242,10 @@ assert.match(logs, /"event":"phoenixd-ready","chain":"testnet3"/);
 assert.doesNotMatch(logs, /phoenixd-wrong-chain/);
 step('the start-up probe reports phoenixd ready on testnet3');
 
-// 9. The logs hold neither the comment, the invoice nor the password.
-const password = inspect.Config.Env.find((entry) => entry.startsWith('PHOENIXD_PASSWORD=')).split('=')[1];
+// 13. The logs name the peer that was turned away, and hold neither the
+// comment, the invoice nor the password.
+assert.match(logs, /"event":"peer-refused","peer":"10\.47\.83\.1[2-4]"/);
+const password = environment.PHOENIXD_PASSWORD;
 assert.ok(password.length >= 32);
 for (const secret of [COMMENT, encodeURIComponent(COMMENT), answer.pr, password]) {
   assert.ok(!logs.includes(secret), 'the logs contain a value they should not');

@@ -1,3 +1,6 @@
 # Rendered by umbrelOS from the template; never committed.
 pandul-lightning-address/lnurl-server.mjs
+# What the app stores on the device: seed, database, tunnel token.
+pandul-lightning-address/data/*/*
+!pandul-lightning-address/data/*/.gitkeep
 node_modules/

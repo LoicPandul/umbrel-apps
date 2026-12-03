@@ -5,20 +5,10 @@ name: Lightning Address
 version: "1.0.0"
 tagline: Receive Lightning payments at sats@pandul.fr
 description: >-
-  Runs phoenixd, a self-custodial Lightning node that manages its own channels and liquidity,
-  together with a small LNURL-pay server that hands out invoices for the Lightning address sats@pandul.fr.
+  Receives Lightning payments at sats@pandul.fr with phoenixd, a self-custodial Lightning node that manages its own channels and liquidity.
 
 
-  Back up the 12-word seed right after the first start: it is stored in the app data, in data/phoenixd/seed.dat.
-  Never run two instances with the same seed.
-
-
-  The node only receives. Its API is not published on the device: it sits on a network private to the app, behind a password.
-  The LNURL-pay server authenticates with the limited-access password, which cannot send payments.
-
-
-  To accept payments from the Internet, route a tunnel to http://pandul-lightning-address-lnurl:8080
-  and restrict it to the path /lnurlp/sats/callback.
+  Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: ""
 
 developer: Pandul
@@ -37,6 +27,10 @@ defaultPassword: ""
 
 # The app terminal opens in the phoenixd container, where phoenix-cli lives.
 defaultShell: phoenixd
+
+# Kept out of the device backups: a new one can be issued at any time.
+backupIgnore:
+  - data/tunnel/token
 
 submitter: Pandul
 submission: https://github.com/LoicPandul/umbrel-apps

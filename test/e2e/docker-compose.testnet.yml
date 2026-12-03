@@ -6,11 +6,18 @@ services:
   app_proxy: !reset null
 
   phoenixd:
+    # The app's own options, on the test chain. check.mjs compares the two.
     command: !override
       - --chain
       - testnet
       - --http-password-limited-access
       - ${APP_SEED}
+      - --auto-liquidity
+      - 2m
+      - --max-mining-fee
+      - "10000"
+      - --max-fee-credit
+      - 50k
     volumes: !override
       # A throwaway volume: the test seed disappears with it.
       - phoenixd-data:/phoenix/.phoenix
@@ -18,7 +25,16 @@ services:
   lnurl:
     environment:
       PHOENIXD_CHAIN: testnet
-      CLIENT_IP_HEADER: ""
+
+  # No tunnel is opened: a local stand-in takes the connector's place, with
+  # its address, its network and its restrictions, and is the only container
+  # that publishes a port.
+  tunnel:
+    image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
+    init: true
+    command: !override ["node", "/stand-in.mjs", "http://10.47.83.11:8080"]
+    volumes: !override
+      - ${E2E_DIR}/tunnel-stand-in.mjs:/stand-in.mjs:ro
     ports:
       - "127.0.0.1:${E2E_PORT:-18080}:8080"
 

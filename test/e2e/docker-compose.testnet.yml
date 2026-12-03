@@ -1,0 +1,26 @@
+# Overrides for a local end-to-end run on testnet, outside umbrelOS.
+# Used by test/e2e/testnet.sh on top of the app's docker-compose.yml.
+
+services:
+  # umbrelOS reads this entry and removes it before starting the containers.
+  app_proxy: !reset null
+
+  phoenixd:
+    command: !override
+      - --chain
+      - testnet
+      - --http-password-limited-access
+      - ${APP_SEED}
+    volumes: !override
+      # A throwaway volume: the test seed disappears with it.
+      - phoenixd-data:/phoenix/.phoenix
+
+  lnurl:
+    environment:
+      PHOENIXD_CHAIN: testnet
+      CLIENT_IP_HEADER: ""
+    ports:
+      - "127.0.0.1:${E2E_PORT:-18080}:8080"
+
+volumes:
+  phoenixd-data:

@@ -1,0 +1,797 @@
+// LNURL-pay server (LUD-06, LUD-12, LUD-16) in front of phoenixd.
+//
+// One file, no dependency. Umbrel copies it to lnurl-server.mjs through its
+// template pass, which substitutes shell-style variables: this source must
+// never contain a dollar sign followed by a letter, an underscore or an
+// opening brace. Strings are therefore built with "+" and not with template
+// literals. test/template.test.mjs enforces it.
+
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { isIPv4, isIPv6 } from 'node:net';
+import { pathToFileURL } from 'node:url';
+
+// ---------------------------------------------------------------------------
+// BOLT11 reader: enough to check that an invoice matches what was asked for
+// (network, amount, description hash). It verifies the bech32 checksum but
+// not the signature.
+// ---------------------------------------------------------------------------
+
+const BECH32_CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+
+// The signature (520 bits) is carried by the last 104 five-bit words.
+const SIGNATURE_WORDS = 104;
+const TIMESTAMP_WORDS = 7;
+
+const TAG_PAYMENT_HASH = 1;
+const TAG_EXPIRY = 6;
+const TAG_DESCRIPTION = 13;
+const TAG_DESCRIPTION_HASH = 23;
+
+const DEFAULT_INVOICE_EXPIRY_SECONDS = 3600;
+
+// Millisatoshis per unit of each amount multiplier, as [numerator, denominator].
+const AMOUNT_MULTIPLIERS = {
+  '': [100_000_000_000n, 1n],
+  m: [100_000_000n, 1n],
+  u: [100_000n, 1n],
+  n: [100n, 1n],
+  p: [1n, 10n],
+};
+
+function bech32Polymod(values) {
+  let chk = 1;
+  for (const value of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ value;
+    for (let i = 0; i < 5; i++) {
+      if ((top >>> i) & 1) chk ^= BECH32_GENERATORS[i];
+    }
+  }
+  return chk >>> 0;
+}
+
+function expandHrp(hrp) {
+  const high = [];
+  const low = [];
+  for (const char of hrp) {
+    const code = char.charCodeAt(0);
+    high.push(code >>> 5);
+    low.push(code & 31);
+  }
+  return [...high, 0, ...low];
+}
+
+function wordsToInt(words) {
+  let value = 0;
+  for (const word of words) value = value * 32 + word;
+  return value;
+}
+
+function wordsToBytes(words) {
+  const bytes = [];
+  let acc = 0;
+  let bits = 0;
+  for (const word of words) {
+    acc = (acc << 5) | word;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((acc >>> bits) & 0xff);
+      acc &= (1 << bits) - 1;
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+function parseHrp(hrp) {
+  const match = /^ln([a-z]+?)(?:(\d+)([munp]?))?$/.exec(hrp);
+  if (!match) throw new Error('not a lightning invoice');
+  const [, network, digits, multiplier = ''] = match;
+  if (digits === undefined) return { network, amountMsat: null };
+  if (digits.startsWith('0')) throw new Error('invalid invoice amount');
+  const [numerator, denominator] = AMOUNT_MULTIPLIERS[multiplier];
+  const scaled = BigInt(digits) * numerator;
+  if (scaled % denominator !== 0n) throw new Error('invalid invoice amount');
+  return { network, amountMsat: scaled / denominator };
+}
+
+export function decodeInvoice(invoice) {
+  if (typeof invoice !== 'string') throw new Error('invoice must be a string');
+  const lower = invoice.toLowerCase();
+  if (invoice !== lower && invoice !== invoice.toUpperCase()) {
+    throw new Error('mixed-case invoice');
+  }
+  const separator = lower.lastIndexOf('1');
+  if (separator < 1) throw new Error('missing bech32 separator');
+  const hrp = lower.slice(0, separator);
+  const words = [];
+  for (const char of lower.slice(separator + 1)) {
+    const index = BECH32_CHARSET.indexOf(char);
+    if (index === -1) throw new Error('invalid bech32 character');
+    words.push(index);
+  }
+  if (bech32Polymod([...expandHrp(hrp), ...words]) !== 1) {
+    throw new Error('invalid bech32 checksum');
+  }
+  const data = words.slice(0, -6);
+  if (data.length < TIMESTAMP_WORDS + SIGNATURE_WORDS) {
+    throw new Error('invoice too short');
+  }
+
+  const { network, amountMsat } = parseHrp(hrp);
+  const decoded = {
+    network,
+    amountMsat,
+    timestamp: wordsToInt(data.slice(0, TIMESTAMP_WORDS)),
+    expirySeconds: DEFAULT_INVOICE_EXPIRY_SECONDS,
+    paymentHash: null,
+    description: null,
+    descriptionHash: null,
+  };
+
+  const tagged = data.slice(TIMESTAMP_WORDS, data.length - SIGNATURE_WORDS);
+  let cursor = 0;
+  while (cursor < tagged.length) {
+    if (cursor + 3 > tagged.length) throw new Error('truncated tagged field');
+    const tag = tagged[cursor];
+    const length = tagged[cursor + 1] * 32 + tagged[cursor + 2];
+    const field = tagged.slice(cursor + 3, cursor + 3 + length);
+    if (field.length !== length) throw new Error('truncated tagged field');
+    cursor += 3 + length;
+
+    if (tag === TAG_PAYMENT_HASH && length === 52) {
+      decoded.paymentHash = wordsToBytes(field).toString('hex');
+    } else if (tag === TAG_DESCRIPTION_HASH && length === 52) {
+      decoded.descriptionHash = wordsToBytes(field).toString('hex');
+    } else if (tag === TAG_DESCRIPTION) {
+      decoded.description = wordsToBytes(field).toString('utf8');
+    } else if (tag === TAG_EXPIRY) {
+      decoded.expirySeconds = wordsToInt(field);
+    }
+  }
+  return decoded;
+}
+
+export function sha256Hex(text) {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// Throws unless `invoice` is what an LNURL-pay wallet expects for this
+// request: right network, exact amount, description hash of the metadata.
+export function assertInvoiceMatches(invoice, { networks, amountMsat, metadata }) {
+  const decoded = decodeInvoice(invoice);
+  if (!networks.includes(decoded.network)) {
+    throw new Error('unexpected invoice network "' + decoded.network + '"');
+  }
+  if (decoded.amountMsat !== BigInt(amountMsat)) {
+    throw new Error('invoice amount differs from the requested amount');
+  }
+  if (decoded.descriptionHash !== sha256Hex(metadata)) {
+    throw new Error('invoice description hash differs from the metadata hash');
+  }
+  return decoded;
+}
+
+// ---------------------------------------------------------------------------
+// Rate limiting: token buckets in memory, with a bounded number of keys.
+// ---------------------------------------------------------------------------
+
+export class TokenBucket {
+  constructor({ capacity, refillPerSecond, now }) {
+    this.capacity = capacity;
+    this.refillPerSecond = refillPerSecond;
+    this.tokens = capacity;
+    this.updatedAt = now;
+  }
+
+  take(now) {
+    const elapsed = Math.max(0, now - this.updatedAt) / 1000;
+    this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerSecond);
+    this.updatedAt = now;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+
+  // Seconds until one token is available again.
+  retryAfter() {
+    if (this.tokens >= 1) return 0;
+    return Math.ceil((1 - this.tokens) / this.refillPerSecond);
+  }
+}
+
+// One bucket per client key plus one bucket shared by everyone. A request
+// passes only if both have a token.
+export class RateLimiter {
+  constructor({ perClient, global, maxClients = 10_000, clock = Date.now }) {
+    this.perClient = perClient;
+    this.maxClients = maxClients;
+    this.clock = clock;
+    this.clients = new Map();
+    this.global = new TokenBucket({ ...global, now: clock() });
+  }
+
+  check(key) {
+    const now = this.clock();
+    let bucket = this.clients.get(key);
+    if (bucket) {
+      // Re-insert to keep the map ordered by last use.
+      this.clients.delete(key);
+    } else {
+      bucket = new TokenBucket({ ...this.perClient, now });
+      if (this.clients.size >= this.maxClients) {
+        this.clients.delete(this.clients.keys().next().value);
+      }
+    }
+    this.clients.set(key, bucket);
+
+    if (!bucket.take(now)) {
+      return { allowed: false, scope: 'client', retryAfter: bucket.retryAfter() };
+    }
+    if (!this.global.take(now)) {
+      // Give the client token back: the refusal is not this client's doing.
+      bucket.tokens = Math.min(bucket.capacity, bucket.tokens + 1);
+      return { allowed: false, scope: 'global', retryAfter: this.global.retryAfter() };
+    }
+    return { allowed: true };
+  }
+}
+
+function expandIPv6(address) {
+  const [head, tail] = address.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail ? tail.split(':') : [];
+  const missing = 8 - headGroups.length - tailGroups.length;
+  const groups =
+    tail === undefined ? headGroups : [...headGroups, ...Array(missing).fill('0'), ...tailGroups];
+  return groups.map((group) => group.padStart(4, '0').toLowerCase());
+}
+
+// Rate-limit key for an address: the address itself for IPv4, the /64 prefix
+// for IPv6 (one subscriber usually owns a whole /64).
+export function clientKey(address) {
+  if (typeof address !== 'string') return 'unknown';
+  let candidate = address.trim();
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(candidate);
+  if (mapped) candidate = mapped[1];
+  if (isIPv4(candidate)) return candidate;
+  if (isIPv6(candidate)) {
+    const zoneless = candidate.split('%')[0];
+    if (zoneless.includes('.')) return zoneless.toLowerCase();
+    return expandIPv6(zoneless).slice(0, 4).join(':') + '::/64';
+  }
+  return 'unknown';
+}
+
+// ---------------------------------------------------------------------------
+// LNURL-pay protocol logic, free of any I/O.
+// ---------------------------------------------------------------------------
+
+const MSAT_PER_SAT = 1000n;
+
+export class LnurlError extends Error {
+  constructor(reason, httpStatus = 400) {
+    super(reason);
+    this.reason = reason;
+    this.httpStatus = httpStatus;
+  }
+}
+
+// LUD-06 metadata, serialised once: its exact bytes are hashed into every
+// invoice, so the same string must be served everywhere.
+export function buildMetadata({ identifier, description }) {
+  return JSON.stringify([
+    ['text/identifier', identifier],
+    ['text/plain', description],
+  ]);
+}
+
+export function lookupPath(config) {
+  return '/.well-known/lnurlp/' + config.username;
+}
+
+export function callbackPath(config) {
+  return '/lnurlp/' + config.username + '/callback';
+}
+
+// LUD-06 step 3 response, with the LUD-12 `commentAllowed` field.
+export function payRequest(config) {
+  return {
+    tag: 'payRequest',
+    callback: config.publicBaseUrl + callbackPath(config),
+    minSendable: Number(config.minSendableMsat),
+    maxSendable: Number(config.maxSendableMsat),
+    metadata: config.metadata,
+    commentAllowed: config.commentAllowed,
+  };
+}
+
+export function errorBody(reason) {
+  return { status: 'ERROR', reason };
+}
+
+function singleValue(params, name) {
+  const values = params.getAll(name);
+  if (values.length > 1) throw new LnurlError('"' + name + '" was given more than once');
+  return values.length === 1 ? values[0] : null;
+}
+
+// Validates the callback query string (LUD-06 step 5, LUD-12) and returns the
+// amount as a whole number of satoshis: phoenixd cannot issue an invoice with
+// a millisatoshi fraction.
+export function parseCallbackQuery(params, config) {
+  const rawAmount = singleValue(params, 'amount');
+  if (rawAmount === null) throw new LnurlError('"amount" is required, in millisatoshis');
+  if (!/^[1-9]\d{0,17}$/.test(rawAmount)) {
+    throw new LnurlError('"amount" must be a positive integer number of millisatoshis');
+  }
+  const amountMsat = BigInt(rawAmount);
+  if (amountMsat < config.minSendableMsat || amountMsat > config.maxSendableMsat) {
+    throw new LnurlError(
+      '"amount" must be between ' +
+        config.minSendableMsat +
+        ' and ' +
+        config.maxSendableMsat +
+        ' millisatoshis',
+    );
+  }
+  if (amountMsat % MSAT_PER_SAT !== 0n) {
+    throw new LnurlError('"amount" must be a whole number of satoshis (a multiple of 1000)');
+  }
+
+  const rawComment = singleValue(params, 'comment');
+  let comment = null;
+  if (rawComment !== null && rawComment !== '') {
+    if (config.commentAllowed === 0) throw new LnurlError('comments are not accepted');
+    // Count characters as the payer sees them, not UTF-16 code units.
+    if ([...rawComment].length > config.commentAllowed) {
+      throw new LnurlError('"comment" is longer than ' + config.commentAllowed + ' characters');
+    }
+    comment = rawComment;
+  }
+
+  return { amountMsat, amountSat: amountMsat / MSAT_PER_SAT, comment };
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, from environment variables.
+// ---------------------------------------------------------------------------
+
+// phoenixd accepts at most 0.2 BTC of pending incoming payments per channel
+// (lightning-kmp `maxHtlcValueInFlightMsat`), and nothing below 1 sat.
+const PHOENIXD_MAX_RECEIVABLE_SAT = 20_000_000;
+const PHOENIXD_MIN_RECEIVABLE_SAT = 1;
+
+// For each value of phoenixd's --chain option: the name phoenixd reports in
+// /getinfo, and the Bitcoin network prefix of its invoices.
+const PHOENIXD_CHAINS = {
+  mainnet: { reportedName: 'mainnet', invoiceNetworks: ['bc'] },
+  testnet: { reportedName: 'testnet3', invoiceNetworks: ['tb'] },
+};
+
+export class ConfigError extends Error {}
+
+function envText(env, name, fallback) {
+  const value = env[name]?.trim();
+  if (value) return value;
+  if (fallback !== undefined) return fallback;
+  throw new ConfigError(name + ' is required');
+}
+
+function envInteger(env, name, fallback, { min, max }) {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d{1,15}$/.test(raw)) throw new ConfigError(name + ' must be a whole number');
+  const value = Number(raw);
+  if (value < min || value > max) {
+    throw new ConfigError(name + ' must be between ' + min + ' and ' + max);
+  }
+  return value;
+}
+
+function parseIdentifier(identifier) {
+  // LUD-16 restricts the user name to a-z, 0-9 and "-_.".
+  const match = /^([a-z0-9._-]+)@([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/.exec(identifier);
+  if (!match) {
+    throw new ConfigError('LNURL_IDENTIFIER must look like name@domain.tld, in lowercase');
+  }
+  return match[1];
+}
+
+function parsePublicBaseUrl(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new ConfigError('LNURL_PUBLIC_BASE_URL is not a URL');
+  }
+  if (url.protocol !== 'https:') throw new ConfigError('LNURL_PUBLIC_BASE_URL must use https');
+  if (url.pathname !== '/' || url.search || url.hash || url.username || url.password) {
+    throw new ConfigError(
+      'LNURL_PUBLIC_BASE_URL must be an origin only, such as https://pay.example.org',
+    );
+  }
+  return url.origin;
+}
+
+function envRate(env, prefix, defaults) {
+  const range = { min: 1, max: 100_000 };
+  const capacity = envInteger(env, prefix + '_BURST', defaults.burst, range);
+  const perMinute = envInteger(env, prefix + '_PER_MINUTE', defaults.perMinute, range);
+  return { capacity, refillPerSecond: perMinute / 60 };
+}
+
+export function loadConfig(env = process.env) {
+  const identifier = envText(env, 'LNURL_IDENTIFIER');
+  const username = parseIdentifier(identifier);
+  const publicBaseUrl = parsePublicBaseUrl(envText(env, 'LNURL_PUBLIC_BASE_URL'));
+  const description = envText(env, 'LNURL_DESCRIPTION', 'Payment to ' + identifier);
+
+  const chain = envText(env, 'PHOENIXD_CHAIN', 'mainnet');
+  if (!Object.hasOwn(PHOENIXD_CHAINS, chain)) {
+    throw new ConfigError('PHOENIXD_CHAIN must be mainnet or testnet');
+  }
+
+  const satRange = { min: PHOENIXD_MIN_RECEIVABLE_SAT, max: PHOENIXD_MAX_RECEIVABLE_SAT };
+  const minSendableSat = envInteger(env, 'LNURL_MIN_SENDABLE_SAT', 1, satRange);
+  const maxSendableSat = envInteger(env, 'LNURL_MAX_SENDABLE_SAT', 2_000_000, satRange);
+  if (minSendableSat > maxSendableSat) {
+    throw new ConfigError('LNURL_MIN_SENDABLE_SAT is above LNURL_MAX_SENDABLE_SAT');
+  }
+
+  const clientIpHeader = envText(env, 'CLIENT_IP_HEADER', '').toLowerCase();
+  if (clientIpHeader && !/^[a-z0-9-]+$/.test(clientIpHeader)) {
+    throw new ConfigError('CLIENT_IP_HEADER is not a header name');
+  }
+
+  const metadata = buildMetadata({ identifier, description });
+  return {
+    identifier,
+    username,
+    publicBaseUrl,
+    metadata,
+    metadataHash: sha256Hex(metadata),
+    minSendableMsat: BigInt(minSendableSat) * MSAT_PER_SAT,
+    maxSendableMsat: BigInt(maxSendableSat) * MSAT_PER_SAT,
+    commentAllowed: envInteger(env, 'LNURL_COMMENT_ALLOWED', 255, { min: 0, max: 1000 }),
+    invoiceExpirySeconds: envInteger(env, 'LNURL_INVOICE_EXPIRY_SECONDS', 3600, {
+      min: 60,
+      max: 86_400,
+    }),
+
+    chain,
+    reportedChain: PHOENIXD_CHAINS[chain].reportedName,
+    invoiceNetworks: PHOENIXD_CHAINS[chain].invoiceNetworks,
+    phoenixdUrl: envText(env, 'PHOENIXD_URL').replace(/\/+$/, ''),
+    phoenixdPassword: envText(env, 'PHOENIXD_PASSWORD'),
+    phoenixdTimeoutMs: envInteger(env, 'PHOENIXD_TIMEOUT_MS', 10_000, { min: 100, max: 60_000 }),
+    maxPendingInvoices: envInteger(env, 'MAX_PENDING_INVOICES', 4, { min: 1, max: 100 }),
+
+    port: envInteger(env, 'PORT', 8080, { min: 1, max: 65_535 }),
+    bindAddress: envText(env, 'BIND_ADDRESS', '0.0.0.0'),
+    // Header that carries the payer's address when a trusted proxy is the
+    // only way in. Empty: use the address of the TCP connection.
+    clientIpHeader,
+
+    invoiceRate: {
+      perClient: envRate(env, 'INVOICE_RATE_PER_CLIENT', { burst: 10, perMinute: 6 }),
+      global: envRate(env, 'INVOICE_RATE_GLOBAL', { burst: 30, perMinute: 20 }),
+    },
+    lookupRate: {
+      perClient: envRate(env, 'LOOKUP_RATE_PER_CLIENT', { burst: 30, perMinute: 30 }),
+      global: envRate(env, 'LOOKUP_RATE_GLOBAL', { burst: 300, perMinute: 300 }),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// phoenixd client. It authenticates with the limited-access password, which
+// cannot send payments.
+// ---------------------------------------------------------------------------
+
+export class PhoenixdError extends Error {}
+
+export class PhoenixdClient {
+  constructor({ baseUrl, password, timeoutMs = 10_000, fetchImpl = fetch }) {
+    this.baseUrl = baseUrl;
+    this.timeoutMs = timeoutMs;
+    this.fetch = fetchImpl;
+    // phoenixd only checks the password of the Basic credentials.
+    this.authorization = 'Basic ' + Buffer.from('lnurl:' + password).toString('base64');
+  }
+
+  async request(method, path, form) {
+    const headers = { authorization: this.authorization, accept: 'application/json' };
+    const init = { method, headers, signal: AbortSignal.timeout(this.timeoutMs) };
+    if (form) {
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      init.body = new URLSearchParams(form).toString();
+    }
+
+    let response;
+    try {
+      response = await this.fetch(this.baseUrl + path, init);
+    } catch (error) {
+      // Never forward the cause: it may quote the request.
+      throw new PhoenixdError(
+        error?.name === 'TimeoutError' ? 'phoenixd did not answer in time' : 'phoenixd is unreachable',
+      );
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new PhoenixdError(
+        response.status === 401
+          ? 'phoenixd refused the password'
+          : 'phoenixd answered HTTP ' + response.status,
+      );
+    }
+    try {
+      return await response.json();
+    } catch {
+      throw new PhoenixdError('phoenixd sent an unreadable answer');
+    }
+  }
+
+  // Returns the BOLT11 invoice as a string.
+  async createInvoice({ amountSat, descriptionHash, expirySeconds, externalId }) {
+    const form = {
+      amountSat: String(amountSat),
+      descriptionHash,
+      expirySeconds: String(expirySeconds),
+    };
+    if (externalId) form.externalId = externalId;
+    const body = await this.request('POST', '/createinvoice', form);
+    if (typeof body?.serialized !== 'string') throw new PhoenixdError('phoenixd sent no invoice');
+    return body.serialized;
+  }
+
+  // Returns the chain phoenixd runs on, as it names it ("mainnet", "testnet3").
+  async getChain() {
+    const body = await this.request('GET', '/getinfo');
+    if (typeof body?.chain !== 'string') throw new PhoenixdError('phoenixd sent no chain');
+    return body.chain;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP layer: two GET routes, rate limited, nothing sensitive in the logs.
+// ---------------------------------------------------------------------------
+
+const MAX_URL_LENGTH = 2048;
+
+const BASE_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  // LUD-01: browser-based wallets must be able to read the answers.
+  'access-control-allow-origin': '*',
+  'cache-control': 'no-store',
+  'x-content-type-options': 'nosniff',
+};
+
+// Control characters would garble the terminal of whoever reads the comment.
+function cleanComment(comment) {
+  return comment.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+}
+
+export function createHandler({ config, phoenixd, log = () => {}, clock = Date.now }) {
+  const lookupRoute = lookupPath(config);
+  const callbackRoute = callbackPath(config);
+  const lookupLimiter = new RateLimiter({ ...config.lookupRate, clock });
+  const invoiceLimiter = new RateLimiter({ ...config.invoiceRate, clock });
+  const lookupBody = payRequest(config);
+  let pendingInvoices = 0;
+
+  function clientOf(request) {
+    const forwarded = config.clientIpHeader && request.headers[config.clientIpHeader];
+    return clientKey(typeof forwarded === 'string' ? forwarded : request.socket.remoteAddress);
+  }
+
+  function send(request, response, status, body, extraHeaders = {}) {
+    const payload = JSON.stringify(body);
+    response.writeHead(status, {
+      ...BASE_HEADERS,
+      ...extraHeaders,
+      'content-length': Buffer.byteLength(payload),
+    });
+    response.end(request.method === 'HEAD' ? undefined : payload);
+    return status;
+  }
+
+  function refuse(request, response, limit) {
+    return send(request, response, 429, errorBody('Too many requests, try again later'), {
+      'retry-after': String(Math.max(1, limit.retryAfter)),
+    });
+  }
+
+  async function callback(request, response, params, entry) {
+    const limit = invoiceLimiter.check(clientOf(request));
+    if (!limit.allowed) return refuse(request, response, limit);
+
+    let query;
+    try {
+      query = parseCallbackQuery(params, config);
+    } catch (error) {
+      if (error instanceof LnurlError) {
+        return send(request, response, error.httpStatus, errorBody(error.reason));
+      }
+      throw error;
+    }
+    const comment = query.comment === null ? '' : cleanComment(query.comment);
+    entry.amountSat = Number(query.amountSat);
+    entry.comment = comment !== '';
+
+    if (pendingInvoices >= config.maxPendingInvoices) {
+      return send(request, response, 503, errorBody('Busy, try again in a moment'), {
+        'retry-after': '2',
+      });
+    }
+    pendingInvoices += 1;
+    try {
+      const invoice = await phoenixd.createInvoice({
+        amountSat: query.amountSat,
+        descriptionHash: config.metadataHash,
+        expirySeconds: config.invoiceExpirySeconds,
+        // phoenixd keeps the comment with the payment, as its external id.
+        externalId: comment,
+      });
+      // Never hand out an invoice the wallet would refuse, or one for
+      // another network or amount.
+      assertInvoiceMatches(invoice, {
+        networks: config.invoiceNetworks,
+        amountMsat: query.amountMsat,
+        metadata: config.metadata,
+      });
+      return send(request, response, 200, { pr: invoice, routes: [] });
+    } catch (error) {
+      entry.error = error.message;
+      return send(request, response, 502, errorBody('Could not create an invoice, try again later'));
+    } finally {
+      pendingInvoices -= 1;
+    }
+  }
+
+  async function route(request, response, entry) {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return send(request, response, 405, errorBody('Method not allowed'), { allow: 'GET, HEAD' });
+    }
+    if (request.url.length > MAX_URL_LENGTH) {
+      return send(request, response, 414, errorBody('Request URL too long'));
+    }
+    const queryStart = request.url.indexOf('?');
+    const path = queryStart === -1 ? request.url : request.url.slice(0, queryStart);
+
+    if (path === lookupRoute) {
+      entry.route = 'lookup';
+      const limit = lookupLimiter.check(clientOf(request));
+      if (!limit.allowed) return refuse(request, response, limit);
+      return send(request, response, 200, lookupBody);
+    }
+    if (path === callbackRoute) {
+      entry.route = 'callback';
+      const params = new URLSearchParams(queryStart === -1 ? '' : request.url.slice(queryStart + 1));
+      return callback(request, response, params, entry);
+    }
+    return send(request, response, 404, errorBody('Not found'));
+  }
+
+  return async function handle(request, response) {
+    const startedAt = clock();
+    // The URL and the client address never reach the log: the query string
+    // carries the payer's comment.
+    const entry = { route: 'other', method: request.method };
+    try {
+      entry.status = await route(request, response, entry);
+    } catch (error) {
+      entry.error = error.message;
+      entry.status = response.headersSent
+        ? response.statusCode
+        : send(request, response, 500, errorBody('Internal error'));
+    }
+    entry.ms = clock() - startedAt;
+    log(entry);
+  };
+}
+
+export function createHttpServer(options) {
+  const server = createServer(
+    {
+      // No route reads a body or needs large headers.
+      maxHeaderSize: 8192,
+      headersTimeout: 10_000,
+      requestTimeout: 15_000,
+      keepAliveTimeout: 5_000,
+    },
+    createHandler(options),
+  );
+  server.maxConnections = 256;
+  server.maxRequestsPerSocket = 100;
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
+
+const PHOENIXD_PROBE_INTERVAL_MS = 15_000;
+
+function logLine(entry) {
+  console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
+}
+
+// phoenixd opens its API only once it is connected to its peers, which can
+// take a while: report when it becomes reachable, and whether it runs on the
+// expected chain.
+export async function reportPhoenixd({
+  config,
+  phoenixd,
+  signal,
+  log = logLine,
+  intervalMs = PHOENIXD_PROBE_INTERVAL_MS,
+}) {
+  let lastError = null;
+  while (!signal.aborted) {
+    try {
+      const chain = await phoenixd.getChain();
+      if (chain === config.reportedChain) {
+        log({ event: 'phoenixd-ready', chain });
+      } else {
+        log({ event: 'phoenixd-wrong-chain', chain, expected: config.reportedChain });
+      }
+      return;
+    } catch (error) {
+      if (error.message !== lastError) {
+        lastError = error.message;
+        log({ event: 'phoenixd-not-ready', error: lastError });
+      }
+    }
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, intervalMs);
+      signal.addEventListener('abort', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+function main() {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    console.error('Configuration error: ' + error.message);
+    process.exit(1);
+  }
+  const phoenixd = new PhoenixdClient({
+    baseUrl: config.phoenixdUrl,
+    password: config.phoenixdPassword,
+    timeoutMs: config.phoenixdTimeoutMs,
+  });
+  const server = createHttpServer({ config, phoenixd, log: logLine });
+  const stopping = new AbortController();
+
+  server.listen(config.port, config.bindAddress, () => {
+    logLine({
+      event: 'listening',
+      port: config.port,
+      identifier: config.identifier,
+      callback: payRequest(config).callback,
+      chain: config.chain,
+    });
+  });
+  reportPhoenixd({ config, phoenixd, signal: stopping.signal });
+
+  for (const signalName of ['SIGTERM', 'SIGINT']) {
+    process.on(signalName, () => {
+      stopping.abort();
+      server.close(() => process.exit(0));
+      server.closeIdleConnections();
+    });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

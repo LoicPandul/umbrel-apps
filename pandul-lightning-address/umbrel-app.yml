@@ -1,0 +1,38 @@
+manifestVersion: 1
+id: pandul-lightning-address
+category: bitcoin
+name: Lightning Address
+version: "1.0.0"
+tagline: Receive Lightning payments at sats@pandul.fr
+description: >-
+  Runs phoenixd, a self-custodial Lightning node that manages its own channels and liquidity,
+  together with a small LNURL-pay server that hands out invoices for the Lightning address sats@pandul.fr.
+
+
+  Back up the 12-word seed right after the first start: it is stored in the app data, in data/phoenixd/seed.dat.
+  Never run two instances with the same seed.
+
+
+  The node only receives. Its API is not published on the device and is password-protected on the internal app network.
+  The LNURL-pay server authenticates with the limited-access password, which cannot send payments.
+
+
+  To accept payments from the Internet, route a tunnel to http://pandul-lightning-address-lnurl:8080
+  and restrict it to the path /lnurlp/sats/callback.
+releaseNotes: ""
+
+developer: Pandul
+website: https://pandul.fr
+dependencies: []
+repo: https://github.com/LoicPandul/umbrel-apps
+support: https://github.com/LoicPandul/umbrel-apps/issues
+
+port: 4753
+gallery: []
+path: "/.well-known/lnurlp/sats"
+
+defaultUsername: ""
+defaultPassword: ""
+
+submitter: Pandul
+submission: https://github.com/LoicPandul/umbrel-apps

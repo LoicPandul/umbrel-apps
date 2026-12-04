@@ -47,6 +47,6 @@ test('the device backup leaves out the offer, and the manifest opens the page', 
   const manifest = readFileSync(new URL('umbrel-app.yml', APP), 'utf8');
   assert.match(manifest, /^backupIgnore:\n  - data\/tunnel\/token\n  - data\/sweep\/offer\n/m);
   assert.match(manifest, /^path: ""$/m);
-  assert.match(manifest, /^version: "1\.3\.1"$/m);
+  assert.match(manifest, /^version: "1\.3\.2"$/m);
   assert.match(manifest, /^defaultShell: phoenixd$/m);
 });

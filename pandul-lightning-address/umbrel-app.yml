@@ -2,7 +2,7 @@ manifestVersion: 1
 id: pandul-lightning-address
 category: bitcoin
 name: Lightning Address
-version: "1.3.1"
+version: "1.3.2"
 tagline: Receive Lightning payments at sats@pandul.fr
 description: >-
   Receives Lightning payments at sats@pandul.fr with phoenixd, a self-custodial Lightning node that manages its own channels and liquidity.
@@ -10,10 +10,10 @@ description: >-
 
   Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: >-
-  The payer now reads "Sats for Loïc (Pandul). Thanks!". The pay request that pandul.fr serves must carry the same message: until it does, some wallets refuse the invoice.
+  The page of the app has a new look, in the colours of pandul.fr, light and dark. Under the balance, a gauge shows how far it is from the threshold of the automatic transfer. What the page does has not changed.
 
 
-  The LNURL server is no longer on the network that all Umbrel apps share.
+  Since 1.3.1: the payer reads "Sats for Loïc (Pandul). Thanks!". The pay request that pandul.fr serves must carry the same message: until it does, some wallets refuse the invoice. The LNURL server is no longer on the network that all Umbrel apps share.
 
 developer: Pandul
 website: https://pandul.fr

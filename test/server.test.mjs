@@ -85,7 +85,7 @@ async function start(env = {}, { password = PASSWORD, url, role } = {}) {
   const config = loadConfig({
     LNURL_IDENTIFIER: 'sats@pandul.fr',
     LNURL_PUBLIC_BASE_URL: 'https://pay.example.org',
-    LNURL_DESCRIPTION: 'Sats for pandul.fr',
+    LNURL_DESCRIPTION: 'Sats for Loïc (Pandul). Thanks!',
     PHOENIXD_URL: url ?? phoenixdUrl,
     PHOENIXD_PASSWORD: password,
     PHOENIXD_TIMEOUT_MS: '300',
@@ -169,7 +169,7 @@ test('lookup returns a LUD-06 pay request', async () => {
   });
   assert.deepEqual(JSON.parse(response.json.metadata), [
     ['text/identifier', 'sats@pandul.fr'],
-    ['text/plain', 'Sats for pandul.fr'],
+    ['text/plain', 'Sats for Loïc (Pandul). Thanks!'],
   ]);
   assert.equal(phoenixd.calls.length, 0);
 });

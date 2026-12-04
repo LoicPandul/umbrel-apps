@@ -11,7 +11,7 @@ import {
   payRequest,
 } from './helpers/load-server.mjs';
 
-const metadata = buildMetadata({ identifier: 'sats@pandul.fr', description: 'Sats for pandul.fr' });
+const metadata = buildMetadata({ identifier: 'sats@pandul.fr', description: 'Sats for Loïc (Pandul). Thanks!' });
 const config = {
   username: 'sats',
   publicBaseUrl: 'https://pay.example.org',
@@ -39,7 +39,7 @@ test('metadata is a JSON array of arrays with an identifier and a plain text ent
   assert.ok(parsed.every((entry) => Array.isArray(entry) && typeof entry[0] === 'string'));
   assert.deepEqual(
     parsed.filter(([type]) => type === 'text/plain'),
-    [['text/plain', 'Sats for pandul.fr']],
+    [['text/plain', 'Sats for Loïc (Pandul). Thanks!']],
   );
   assert.deepEqual(
     parsed.filter(([type]) => type === 'text/identifier'),

@@ -138,7 +138,7 @@ async function start(env = {}, { zaps = true, role } = {}) {
   const loaded = loadConfig({
     LNURL_IDENTIFIER: 'sats@pandul.fr',
     LNURL_PUBLIC_BASE_URL: 'https://pay.example.org',
-    LNURL_DESCRIPTION: 'Sats for pandul.fr',
+    LNURL_DESCRIPTION: 'Sats for Loïc (Pandul). Thanks!',
     PHOENIXD_URL: phoenixdUrl,
     PHOENIXD_PASSWORD: PASSWORD,
     PHOENIXD_TIMEOUT_MS: '300',

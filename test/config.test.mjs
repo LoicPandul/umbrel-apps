@@ -47,7 +47,7 @@ test('overrides', () => {
   const config = loadConfig({
     ...base,
     LNURL_PUBLIC_BASE_URL: 'https://pay.example.org/',
-    LNURL_DESCRIPTION: 'Sats for pandul.fr',
+    LNURL_DESCRIPTION: 'Sats for Loïc (Pandul). Thanks!',
     LNURL_MIN_SENDABLE_SAT: '21',
     LNURL_MAX_SENDABLE_SAT: '100000',
     LNURL_COMMENT_ALLOWED: '0',
@@ -66,7 +66,7 @@ test('overrides', () => {
   assert.equal(config.phoenixdUrl, 'http://phoenixd:9740');
   assert.equal(config.clientIpHeader, 'cf-connecting-ip');
   assert.equal(config.invoiceRate.global.refillPerSecond, 2);
-  assert.match(config.metadata, /Sats for pandul\.fr/);
+  assert.match(config.metadata, /Sats for Loïc \(Pandul\)\. Thanks!/);
 });
 
 test('required values', () => {

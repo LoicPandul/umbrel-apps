@@ -100,6 +100,94 @@ test('a lookup whose metadata differs from the server one fails on the invoice',
   await assert.rejects(checkAddress('sats@pandul.fr', { fetchImpl: drifted }), /description hash is not the hash of the metadata/);
 });
 
+// --- The message the payer reads ----------------------------------------------
+
+// The website serves a file written by hand, and the app builds the metadata
+// from its own configuration: two copies of one string, which a wallet
+// compares through a hash. The accented letter is where they could part.
+const ACCENT = String.fromCodePoint(0xef);
+const MESSAGE = 'Sats for Lo' + ACCENT + 'c (Pandul). Thanks!';
+const messageServer = createHttpServer({
+  config: loadConfig({
+    LNURL_IDENTIFIER: 'sats@pandul.fr',
+    LNURL_PUBLIC_BASE_URL: 'https://pay.example.org',
+    LNURL_DESCRIPTION: MESSAGE,
+    PHOENIXD_URL: 'http://unused',
+    PHOENIXD_PASSWORD: 'unused',
+    INVOICE_RATE_PER_CLIENT_BURST: '100',
+  }),
+  phoenixd,
+});
+let messageLocal;
+
+before(async () => {
+  await new Promise((resolve) => messageServer.listen(0, '127.0.0.1', resolve));
+  messageLocal = 'http://127.0.0.1:' + messageServer.address().port;
+});
+
+after(() => {
+  messageServer.close();
+  messageServer.closeAllConnections();
+});
+
+// The file of the website, as the text it is, with `text` for the payer. The
+// metadata is a string inside the file: JSON inside JSON.
+const websiteFile = (text, encode = JSON.stringify) =>
+  '{"tag":"payRequest","callback":"https://pay.example.org/lnurlp/sats/callback","minSendable":1000,' +
+  '"maxSendable":2000000000,"metadata":' +
+  encode('[["text/identifier","sats@pandul.fr"],["text/plain","' + text + '"]]') +
+  ',"commentAllowed":255}';
+
+// The website answers with that file, the callback host with the app.
+const withWebsiteFile = (file) => async (url, init) => {
+  const { pathname, search } = new URL(url);
+  if (pathname.startsWith('/.well-known/')) {
+    return new Response(file, { headers: { 'content-type': 'application/json' } });
+  }
+  return fetch(messageLocal + pathname + search, init);
+};
+
+test('the app and a website file that carry the same message pass', async () => {
+  const file = websiteFile(MESSAGE);
+  assert.ok(Buffer.from(file, 'utf8').includes(Buffer.from([0xc3, 0xaf])));
+  const facts = await checkAddress('sats@pandul.fr', { fetchImpl: withWebsiteFile(file) });
+  assert.equal(facts[4], 'invoice commits to the metadata of the lookup');
+  // The file may escape the letter for its own JSON: a wallet reads the same
+  // string out of it.
+  const escaped = websiteFile(MESSAGE, (metadata) => JSON.stringify(metadata).replace(ACCENT, '\\u00ef'));
+  assert.ok(escaped.includes('Lo\\u00efc') && !escaped.includes(ACCENT));
+  assert.equal((await checkAddress('sats@pandul.fr', { fetchImpl: withWebsiteFile(escaped) })).length, 5);
+});
+
+test('a website file that still carries the message of the version before fails on the invoice', async () => {
+  // What a payer meets between the update of the app and the one of the file.
+  await assert.rejects(
+    checkAddress('sats@pandul.fr', { fetchImpl: withWebsiteFile(websiteFile('Sats for pandul.fr')) }),
+    /description hash is not the hash of the metadata/,
+  );
+});
+
+test('a website file that writes the accented letter another way fails on the invoice', async () => {
+  const fails = (text) =>
+    assert.rejects(
+      checkAddress('sats@pandul.fr', { fetchImpl: withWebsiteFile(websiteFile(text)) }),
+      /description hash is not the hash of the metadata/,
+      text,
+    );
+  // A plain letter followed by a combining mark: the same on a screen.
+  const decomposed = MESSAGE.normalize('NFD');
+  assert.notEqual(decomposed, MESSAGE);
+  assert.equal(decomposed.normalize('NFC'), MESSAGE);
+  await fails(decomposed);
+  // An escape inside the metadata itself: it reads as the same letter once
+  // the metadata is parsed, and stays an escape, six other bytes, in the
+  // string the wallet hashes.
+  const escapedInside = MESSAGE.replace(ACCENT, '\\u00ef');
+  assert.equal(JSON.parse('"' + escapedInside + '"'), MESSAGE);
+  await fails(escapedInside);
+  await fails(MESSAGE.replace(ACCENT, 'i'));
+});
+
 // --- Nostr zaps ----------------------------------------------------------------
 
 const RECEIPT_PUBKEY = publicKeyOf(RECEIPT_KEY);

@@ -60,7 +60,10 @@ services:
       LNURL_IDENTIFIER: sats@pandul.fr
       # Public origin of the callback, as written in the pay request.
       LNURL_PUBLIC_BASE_URL: https://ln.pandul.fr
-      LNURL_DESCRIPTION: Sats for pandul.fr
+      # What the payer reads. Its bytes are hashed into every invoice that
+      # is not a zap, and the pay request that the website serves must carry
+      # the same ones.
+      LNURL_DESCRIPTION: "Sats for Loïc (Pandul). Thanks!"
       LNURL_MIN_SENDABLE_SAT: 1
       LNURL_MAX_SENDABLE_SAT: 2000000
       # Fixed addresses rather than names, on networks private to the app.

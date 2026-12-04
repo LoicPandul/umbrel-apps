@@ -77,8 +77,17 @@ assert.ok(AMOUNT_MSAT >= lookup.minSendable && AMOUNT_MSAT <= lookup.maxSendable
 const metadata = JSON.parse(lookup.metadata);
 assert.ok(metadata.some(([type]) => type === 'text/plain'));
 assert.ok(metadata.some(([type, value]) => type === 'text/identifier' && value === 'sats@pandul.fr'));
+// What the payer reads is the message of the app's compose file, as Docker
+// handed it to the container: the same string, accented letter included, and
+// the metadata is that string and the address, written one way only.
+const message = app.lnurl.environment.LNURL_DESCRIPTION;
+assert.equal(message, 'Sats for Lo' + String.fromCodePoint(0xef) + 'c (Pandul). Thanks!');
+assert.deepEqual(metadata, [['text/identifier', 'sats@pandul.fr'], ['text/plain', message]]);
+assert.equal(lookup.metadata, JSON.stringify(metadata));
+assert.equal(Buffer.byteLength(lookup.metadata, 'utf8'), lookup.metadata.length + 1);
 const callback = new URL(lookup.callback);
 step('lookup: ' + JSON.stringify({ ...lookup, metadata }));
+step('the payer reads "' + message + '": metadata of ' + Buffer.byteLength(lookup.metadata, 'utf8') + ' bytes, sha256 ' + sha256Hex(lookup.metadata));
 
 // 2. LUD-06 callback, on the path the pay request announces.
 const query = '?amount=' + AMOUNT_MSAT + '&comment=' + encodeURIComponent(COMMENT);

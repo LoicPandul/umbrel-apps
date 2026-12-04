@@ -14,6 +14,9 @@ const COMPOSE_PATH = fileURLToPath(
 );
 const APP_DATA_DIR = '/umbrel/app-data/pandul-lightning-address';
 const APP_SEED = 'a'.repeat(64);
+// SHA-256 of the metadata the app announces, computed outside this code
+// (printf '%s' '<metadata>' | sha256sum): what every plain invoice commits to.
+const METADATA_HASH = '047a78388bc9fd7f56cea746a439801d3e20a1d4805a243ed7b5b616a13093ee';
 
 function readModel() {
   // umbrelOS takes `app_proxy` out before Docker sees the file: it has no image.
@@ -122,6 +125,28 @@ test('no container of the app is on the network all apps share', { skip }, () =>
   assert.doesNotMatch(text, /^\s+default:/m);
   // Neither is one reached by its name or by the address it has there.
   assert.doesNotMatch(text, /umbrel_main_network|external:|10\.21\.\d+\.\d+/);
+});
+
+test('the payer reads the message of the compose file, byte for byte', { skip }, async () => {
+  const { loadConfig, sha256Hex } = await import('./helpers/load-server.mjs');
+  const description = services.lnurl.environment.LNURL_DESCRIPTION;
+  const name = 'Lo' + String.fromCodePoint(0xef) + 'c';
+  assert.equal(description, 'Sats for ' + name + ' (Pandul). Thanks!');
+  // One code point for the accented letter, two bytes in UTF-8: a wallet
+  // hashes these bytes, and the website must serve the same ones.
+  assert.equal(description, description.normalize('NFC'));
+  assert.equal(Buffer.from(description, 'utf8').length, description.length + 1);
+  assert.ok(Buffer.from(description, 'utf8').includes(Buffer.from([0xc3, 0xaf])));
+  const config = loadConfig(services.lnurl.environment);
+  assert.equal(
+    config.metadata,
+    '[["text/identifier","sats@pandul.fr"],["text/plain","Sats for ' + name + ' (Pandul). Thanks!"]]',
+  );
+  // The accented letter stays as it is in the string that is hashed: no
+  // JSON escape, which would be other bytes and another hash.
+  assert.doesNotMatch(config.metadata, /\\u/);
+  assert.equal(config.metadataHash, sha256Hex(config.metadata));
+  assert.equal(config.metadataHash, METADATA_HASH);
 });
 
 test('each secret is mounted or passed where it is needed, nowhere else', { skip }, () => {

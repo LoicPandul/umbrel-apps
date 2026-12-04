@@ -83,7 +83,7 @@ services:
       # first start, in a directory no other container mounts. The receipts
       # go to these relays and to no other, whatever a zap request names.
       NOSTR_KEY_FILE: /nostr/key
-      NOSTR_RELAYS: wss://relay.damus.io wss://nos.lol wss://relay.primal.net
+      NOSTR_RELAYS: wss://relay.damus.io wss://relay.snort.social wss://relay.primal.net
       # They leave through Tor and through nothing else, so that a relay
       # never sees the address of the device. The proxy is given the name of
       # the relay and resolves it at the far end. Without Tor, no receipt.

@@ -7,6 +7,11 @@
 // the owner of the device puts there by hand. Nothing it reads from another
 // container can change that destination.
 //
+// An offer of the node itself is not a destination: what is sent to it comes
+// back less the fee, and would leave again. The offer phoenixd gives out for
+// the node is never paid, and a transfer that the node received itself is
+// the last one sent to its offer.
+//
 // One file, no dependency. Umbrel copies it to sweep.mjs through its template
 // pass, which substitutes shell-style variables: this source must never
 // contain a dollar sign followed by a letter, an underscore or an opening
@@ -62,17 +67,22 @@ export function readPassword(text) {
 
 const BECH32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
 const OFFER_PATTERN = new RegExp('^lno1[' + BECH32 + ']{40,4000}$');
+const OFFER_MARK_PATTERN = /^lno1[a-z0-9]{6}\.\.\.[a-z0-9]{6}\/[0-9]{2,4}$/;
+const PAYMENT_HASH_PATTERN = /^[0-9a-f]{64}$/;
 
 // A BOLT12 offer, as a wallet shows it: one bech32 string without checksum,
 // in one case, possibly cut in chunks joined by "+". Returns the offer in
-// lower case and a hint short enough for a log, or null.
+// lower case, a hint short enough for a log, and a mark that tells the offer
+// from another one in the status file without keeping it there (its two ends
+// and its length), or null.
 export function readOffer(text) {
   if (typeof text !== 'string' || text.length > MAX_FILE_BYTES) return null;
   const joined = text.trim().replace(/\+\s*/g, '');
   if (joined !== joined.toLowerCase() && joined !== joined.toUpperCase()) return null;
   const offer = joined.toLowerCase();
   if (!OFFER_PATTERN.test(offer)) return null;
-  return { offer, hint: offer.slice(0, 10) + '...' + offer.slice(-6) };
+  const hint = offer.slice(0, 10) + '...' + offer.slice(-6);
+  return { offer, hint, mark: hint + '/' + offer.length };
 }
 
 // The threshold chosen on the dashboard: {"thresholdSat": 1000}.
@@ -175,6 +185,11 @@ export function loadConfig(env = process.env) {
 
 export class PhoenixdError extends Error {}
 
+const readPaymentHash = (value) =>
+  typeof value === 'string' && PAYMENT_HASH_PATTERN.test(value) ? value : null;
+const readOfferMark = (value) =>
+  typeof value === 'string' && OFFER_MARK_PATTERN.test(value) ? value : null;
+
 async function readBounded(response, limit) {
   if (Number(response.headers.get('content-length')) > limit) {
     await response.body?.cancel();
@@ -200,7 +215,8 @@ export class PhoenixdClient {
     this.authorization = 'Basic ' + Buffer.from('sweep:' + password).toString('base64');
   }
 
-  async request(method, path, form, timeoutMs = this.timeoutMs) {
+  // The answer of phoenixd, as the text it is.
+  async requestText(method, path, form, timeoutMs = this.timeoutMs) {
     const headers = { authorization: this.authorization, accept: 'application/json' };
     // A redirect is never followed: the password goes to phoenixd only.
     const init = { method, headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) };
@@ -222,7 +238,8 @@ export class PhoenixdClient {
     } catch (error) {
       throw failure(error);
     }
-    if (!response.ok) {
+    // An answer without content is no answer to any of the calls below.
+    if (!response.ok || response.status === 204) {
       await response.body?.cancel();
       const refusal = new PhoenixdError(
         response.status === 401
@@ -232,12 +249,15 @@ export class PhoenixdClient {
       refusal.status = response.status;
       throw refusal;
     }
-    let text;
     try {
-      text = await readBounded(response, MAX_ANSWER_BYTES);
+      return await readBounded(response, MAX_ANSWER_BYTES);
     } catch (error) {
       throw failure(error);
     }
+  }
+
+  async request(method, path, form, timeoutMs = this.timeoutMs) {
+    const text = await this.requestText(method, path, form, timeoutMs);
     try {
       return JSON.parse(text);
     } catch {
@@ -284,7 +304,12 @@ export class PhoenixdClient {
         if (outcome.paid !== null && outcome.paid.at >= completedAt) continue;
         // `sent` counts the fee, in satoshis; `fees` is in millisatoshis.
         const feeSat = Math.floor(fees / 1000);
-        outcome.paid = { at: completedAt, amountSat: Math.max(0, sent - feeSat), feeSat };
+        outcome.paid = {
+          at: completedAt,
+          amountSat: Math.max(0, sent - feeSat),
+          feeSat,
+          paymentHash: readPaymentHash(payment.paymentHash),
+        };
       } else if (payment.completedAt == null) {
         outcome.pending = true;
       }
@@ -303,6 +328,31 @@ export class PhoenixdClient {
     }
   }
 
+  // The offer phoenixd gives out for this very node: the one it prints at
+  // each start, and the answer of its "getoffer" command. phoenixd sends it
+  // alone, as text.
+  async getOwnOffer() {
+    const text = await this.requestText('GET', '/getoffer');
+    const offer = readOffer(text.trim().replace(/^"|"$/g, ''));
+    if (offer === null) throw new PhoenixdError('phoenixd sent no offer of its own');
+    return offer.offer;
+  }
+
+  // Whether this node received the payment itself. For a payment hash it
+  // never received, phoenixd 0.9.3 answers 404; its source reads as if it
+  // answered 204.
+  async hasReceived(paymentHash) {
+    let body;
+    try {
+      body = await this.request('GET', '/payments/incoming/' + paymentHash);
+    } catch (error) {
+      if (error.status === 404 || error.status === 204) return false;
+      throw error;
+    }
+    if (body?.paymentHash !== paymentHash) throw new PhoenixdError('phoenixd sent an unreadable answer');
+    return true;
+  }
+
   // Pays the whole balance to the offer. phoenixd works out the amount
   // itself, so that the amount and its fee never exceed the balance.
   async sendAll(offer) {
@@ -311,7 +361,14 @@ export class PhoenixdClient {
       Number.isSafeInteger(body?.recipientAmountSat) &&
       Number.isSafeInteger(body?.routingFeeSat) &&
       typeof body?.paymentPreimage === 'string';
-    if (sent) return { sent: true, amountSat: body.recipientAmountSat, feeSat: body.routingFeeSat };
+    if (sent) {
+      return {
+        sent: true,
+        amountSat: body.recipientAmountSat,
+        feeSat: body.routingFeeSat,
+        paymentHash: readPaymentHash(body.paymentHash),
+      };
+    }
     return { sent: false, reason: plainText(body?.reason) || 'phoenixd reported no reason' };
   }
 }
@@ -351,8 +408,11 @@ function restoreMemory(text) {
   const memory = {
     failures: 0,
     nextAttemptAt: 0,
-    // When a transfer was asked for and no answer has been read yet.
+    // When a transfer was asked for and no answer has been read yet, and the
+    // mark of the offer it was sent to.
     unansweredSince: null,
+    unansweredOffer: null,
+    // With its payment hash and the mark of its offer, when they are known.
     lastTransfer: null,
     lastFailure: null,
   };
@@ -368,9 +428,16 @@ function restoreMemory(text) {
   }
   if (isTime(saved.nextAttemptAt)) memory.nextAttemptAt = saved.nextAttemptAt;
   if (isTime(saved.unansweredSince)) memory.unansweredSince = saved.unansweredSince;
+  memory.unansweredOffer = readOfferMark(saved.unansweredOffer);
   const transfer = saved.lastTransfer;
   if (transfer && isTime(transfer.at) && isTime(transfer.amountSat) && isTime(transfer.feeSat)) {
-    memory.lastTransfer = { at: transfer.at, amountSat: transfer.amountSat, feeSat: transfer.feeSat };
+    memory.lastTransfer = {
+      at: transfer.at,
+      amountSat: transfer.amountSat,
+      feeSat: transfer.feeSat,
+      paymentHash: readPaymentHash(transfer.paymentHash),
+      offer: readOfferMark(transfer.offer),
+    };
   }
   const failure = saved.lastFailure;
   if (failure && isTime(failure.at)) {
@@ -406,7 +473,9 @@ export class Sweeper {
     this.running = null;
     this.again = false;
     // The offer phoenixd has already read, to ask it once per offer.
-    this.checkedOffer = { text: null, valid: false };
+    this.checkedOffer = { text: null, valid: false, own: false };
+    // The transfer phoenixd was already asked about, to ask once per transfer.
+    this.checkedTransfer = { paymentHash: null, cameBack: false };
     this.lastReported = {};
   }
 
@@ -493,11 +562,17 @@ export class Sweeper {
       return 'wrong-chain';
     }
     if (this.checkedOffer.text !== offer.offer) {
-      this.checkedOffer = { text: offer.offer, valid: await phoenixd.acceptsOffer(offer.offer) };
-      this.log({ event: 'offer', hint: offer.hint, valid: this.checkedOffer.valid });
+      const valid = await phoenixd.acceptsOffer(offer.offer);
+      // The offer of the node itself, taken from its log or from its
+      // "getoffer" command in place of the one of a wallet. Without an answer
+      // on that, nothing is sent.
+      const own = valid && (await phoenixd.getOwnOffer()) === offer.offer;
+      this.checkedOffer = { text: offer.offer, valid, own };
+      this.log({ event: 'offer', hint: offer.hint, valid, ...(own ? { own: true } : {}) });
     }
     if (!this.checkedOffer.valid) return 'invalid-offer';
     status.offer.valid = true;
+    if (this.checkedOffer.own) return 'own-offer';
 
     // A transfer was asked for and its answer never came: this program was
     // stopped, or phoenixd took too long. Find out what became of it before
@@ -509,13 +584,29 @@ export class Sweeper {
       if (since.paid) {
         memory.failures = 0;
         memory.nextAttemptAt = 0;
-        memory.lastTransfer = since.paid;
+        // Sent to the offer of the file as it was then, not as it is now.
+        memory.lastTransfer = { ...since.paid, offer: memory.unansweredOffer };
         this.log({ event: 'transfer-sent', amountSat: since.paid.amountSat, feeSat: since.paid.feeSat, late: true });
       } else {
         memory.lastFailure = { at: memory.unansweredSince, reason: 'phoenixd gave no answer' };
         this.log({ event: 'transfer-failed', reason: 'phoenixd gave no answer', failuresInARow: memory.failures });
       }
       memory.unansweredSince = null;
+      memory.unansweredOffer = null;
+    }
+
+    // The last transfer to this offer, if this node received it itself, went
+    // nowhere: the offer is one of the node, in a form phoenixd does not give
+    // out by itself. Its fee is lost; no other is, as long as the file holds
+    // that offer. Without an answer on that, nothing is sent.
+    const last = memory.lastTransfer;
+    if (last !== null && last.paymentHash !== null && last.offer === offer.mark) {
+      if (this.checkedTransfer.paymentHash !== last.paymentHash) {
+        const cameBack = await phoenixd.hasReceived(last.paymentHash);
+        this.checkedTransfer = { paymentHash: last.paymentHash, cameBack };
+        if (cameBack) this.log({ event: 'transfer-came-back', hint: offer.hint, feeSat: last.feeSat });
+      }
+      if (this.checkedTransfer.cameBack) return 'own-offer';
     }
 
     const balanceSat = await phoenixd.getBalanceSat();
@@ -534,6 +625,7 @@ export class Sweeper {
     memory.failures += 1;
     memory.nextAttemptAt = now + delay;
     memory.unansweredSince = now;
+    memory.unansweredOffer = offer.mark;
     await this.save({ ...status, state: 'sending' });
 
     let result;
@@ -551,11 +643,18 @@ export class Sweeper {
       result = { sent: false, reason: error.message };
     }
     memory.unansweredSince = null;
+    memory.unansweredOffer = null;
     const at = this.clock();
     if (result.sent) {
       memory.failures = 0;
       memory.nextAttemptAt = 0;
-      memory.lastTransfer = { at, amountSat: result.amountSat, feeSat: result.feeSat };
+      memory.lastTransfer = {
+        at,
+        amountSat: result.amountSat,
+        feeSat: result.feeSat,
+        paymentHash: result.paymentHash,
+        offer: offer.mark,
+      };
       this.log({
         event: 'transfer-sent',
         amountSat: result.amountSat,
@@ -590,6 +689,7 @@ export class Sweeper {
       failures: memory.failures,
       nextAttemptAt: memory.nextAttemptAt,
       unansweredSince: memory.unansweredSince,
+      unansweredOffer: memory.unansweredOffer,
       lastTransfer: memory.lastTransfer,
       lastFailure: memory.lastFailure,
     };

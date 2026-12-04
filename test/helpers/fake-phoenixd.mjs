@@ -13,6 +13,11 @@ export const LIMITED_PASSWORD = 'l'.repeat(64);
 // stands behind it.
 export const TEST_OFFER = 'lno1' + 'qgsqvgnwgcg35z6ee2h3yczraddm72xrfua9uve2rlrm9deu7xyfzr'.repeat(4);
 export const OTHER_OFFER = 'lno1' + 'pg257enxv4ezqcneype82um50ynhxgrwdajx283qfwdpl28qqmc78y'.repeat(4);
+// The offers of the node itself: the one phoenixd prints at each start and
+// gives on /getoffer, and another one, as /createoffer makes them. A payment
+// to either comes back to the node, less the fee.
+export const NODE_OFFER = 'lno1' + 'zrxq8pjw7qjlm68mtp7e3yvxee4y5xrgjhhyf2fxhlphpckrvevh50u0q'.repeat(4);
+export const NODE_SECOND_OFFER = 'lno1' + 'qsqqgqqyqzqqqcqqz5v0w3xk9a8f2tdjn7le6mu4hcqsyqcyq5rqwzqf'.repeat(4);
 
 // What phoenixd takes for a Lightning payment: 4 sat plus 0.4 %
 // (conf/Lsp.kt). Mirrors TrampolineFees.calculateReverseAmount of
@@ -50,11 +55,45 @@ export async function startFakePhoenixd(options = {}) {
     payOutcome: 'sent',
     failureReason: 'recipient is offline or does not have enough inbound liquidity',
     payDelayMs: 0,
-    validOffers: new Set([TEST_OFFER, OTHER_OFFER]),
+    validOffers: new Set([TEST_OFFER, OTHER_OFFER, NODE_OFFER, NODE_SECOND_OFFER]),
+    ownOffer: NODE_OFFER,
+    ownOffers: new Set([NODE_OFFER, NODE_SECOND_OFFER]),
+    // 'refuse' makes /getoffer, or the lookup of one incoming payment, answer
+    // HTTP 500; 'no-content' makes the lookup answer 204 for an unknown hash.
+    offerOutcome: 'answer',
+    lookupOutcome: 'answer',
     requests: [],
     sockets: new Set(),
     ...options,
   };
+
+  // A payment received: it adds to the balance and is announced on the
+  // WebSocket.
+  const receive = (amountSat, { externalId = null, payerNote = null, at = state.clock(), paymentHash = null } = {}) => {
+    state.balanceSat += amountSat;
+    const payment = {
+      type: 'incoming_payment',
+      subType: 'lightning',
+      paymentHash: paymentHash ?? createHash('sha256').update(randomBytes(32)).digest('hex'),
+      externalId,
+      payerNote,
+      isPaid: true,
+      receivedSat: amountSat,
+      fees: 0,
+      completedAt: at,
+      createdAt: at - 2000,
+    };
+    state.incoming.unshift(payment);
+    const frame = Buffer.from(
+      JSON.stringify({ type: 'payment_received', amountSat, paymentHash: payment.paymentHash, externalId, payerNote }),
+    );
+    const header = frame.length < 126 ? Buffer.from([0x81, frame.length]) : Buffer.from([0x81, 126, frame.length >> 8, frame.length & 255]);
+    for (const socket of state.sockets) socket.write(Buffer.concat([header, frame]));
+  };
+  // A payment to an offer of the node itself: what was sent is received by
+  // the same node, under the same payment hash. The fee alone is gone.
+  const comeBack = (payment, amounts) =>
+    receive(Math.trunc(amounts.amountMsat / 1000), { paymentHash: payment.paymentHash });
 
   const server = createServer((request, response) => {
     const chunks = [];
@@ -88,6 +127,20 @@ export async function startFakePhoenixd(options = {}) {
       if (request.method === 'GET' && path === '/payments/incoming') {
         const limit = Number(new URLSearchParams(query).get('limit') ?? 20);
         return json(state.incoming.slice(0, limit));
+      }
+      // One incoming payment by its hash: phoenixd 0.9.3 answers 404 for a
+      // hash it never received ('no-content': 204, as its source reads).
+      if (request.method === 'GET' && path.startsWith('/payments/incoming/')) {
+        if (state.lookupOutcome === 'refuse') return text(500, 'internal error');
+        const hash = path.slice('/payments/incoming/'.length);
+        if (!/^[0-9a-f]{64}$/.test(hash)) return text(400, 'Invalid paymentHash');
+        const payment = state.incoming.find((entry) => entry.paymentHash === hash);
+        if (payment) return json(payment);
+        return state.lookupOutcome === 'no-content' ? response.writeHead(204).end() : text(404, 'Not found');
+      }
+      // The offer of the node itself, alone and as text.
+      if (request.method === 'GET' && path === '/getoffer') {
+        return state.offerOutcome === 'refuse' ? text(500, 'internal error') : text(200, state.ownOffer);
       }
       if (request.method === 'GET' && path === '/payments/outgoing') {
         const params = new URLSearchParams(query);
@@ -132,10 +185,11 @@ export async function startFakePhoenixd(options = {}) {
           return json({ type: 'payment_failed', paymentHash: payment.paymentHash, reason: 'insufficient balance' });
         }
         state.outgoing.push(payment);
+        const toItself = state.ownOffers.has(form.offer);
         if (outcome === 'hang') {
           // The money is on its way and no longer in the balance.
           state.balanceSat = 0;
-          state.hanging = { payment, response };
+          state.hanging = { payment, response, amounts, toItself };
           return;
         }
         const settle = () => {
@@ -145,6 +199,7 @@ export async function startFakePhoenixd(options = {}) {
           }
           payment.isPaid = true;
           state.balanceSat = 0;
+          if (toItself) comeBack(payment, amounts);
           return json({
             recipientAmountSat: Math.trunc(amounts.amountMsat / 1000),
             routingFeeSat: Math.trunc(amounts.feeMsat / 1000),
@@ -195,34 +250,16 @@ export async function startFakePhoenixd(options = {}) {
     url,
     basic,
     paymentsAsked: () => state.requests.filter((request) => request.path === '/payoffer'),
-    // A donation: it adds to the balance and is announced on the WebSocket.
-    receive(amountSat, { externalId = null, payerNote = null, at = state.clock() } = {}) {
-      state.balanceSat += amountSat;
-      const payment = {
-        type: 'incoming_payment',
-        subType: 'lightning',
-        paymentHash: createHash('sha256').update(randomBytes(32)).digest('hex'),
-        externalId,
-        payerNote,
-        isPaid: true,
-        receivedSat: amountSat,
-        fees: 0,
-        completedAt: at,
-        createdAt: at - 2000,
-      };
-      state.incoming.unshift(payment);
-      const frame = Buffer.from(
-        JSON.stringify({ type: 'payment_received', amountSat, paymentHash: payment.paymentHash, externalId, payerNote }),
-      );
-      const header = frame.length < 126 ? Buffer.from([0x81, frame.length]) : Buffer.from([0x81, 126, frame.length >> 8, frame.length & 255]);
-      for (const socket of state.sockets) socket.write(Buffer.concat([header, frame]));
-    },
+    // A donation.
+    receive: (amountSat, { externalId = null, payerNote = null, at = state.clock() } = {}) =>
+      receive(amountSat, { externalId, payerNote, at }),
     // Ends a payment left pending by the 'hang' outcome.
     settleHanging(paid) {
-      const { payment } = state.hanging;
+      const { payment, amounts, toItself } = state.hanging;
       payment.completedAt = state.clock();
       payment.isPaid = paid;
       if (!paid) state.balanceSat = payment.sent;
+      else if (toItself) comeBack(payment, amounts);
       state.hanging = null;
     },
     async stop() {

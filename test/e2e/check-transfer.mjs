@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 
-import { OTHER_OFFER, TEST_OFFER } from '../helpers/fake-phoenixd.mjs';
+import { NODE_OFFER, NODE_SECOND_OFFER, OTHER_OFFER, TEST_OFFER } from '../helpers/fake-phoenixd.mjs';
 import { fromDevice } from './device.mjs';
 
 const [project, appData] = process.argv.slice(2);
@@ -261,5 +261,55 @@ assert.deepEqual([...new Set(said)].filter((name) => !known.includes(name)), [])
 assert.equal(said.filter((name) => name === 'transfer-sent').length, 6);
 assert.equal(said.filter((name) => name === 'transfer-failed').length, 1);
 step('logs: ' + logs.trim().split('\n').length + ' lines, no offer beyond its two ends, no password, no comment');
+
+// 10. The owner takes an offer of the node itself for the one of a wallet.
+// What is sent to such an offer comes back less the fee, over the threshold
+// again: without a guard it would leave again at once, until the fees have
+// eaten the balance. The offer phoenixd gives out for the node is never paid.
+const sentence = /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./;
+putOffer(NODE_OFFER);
+await waitForStatus('the offer of the node to be refused', (current) => current.state === 'own-offer', 30_000);
+receive(5000);
+await sleep(15_000);
+state = node();
+assert.equal(state.payments.length, 7, 'a transfer was sent to the offer of the node');
+assert.equal(state.balanceSat, 5000);
+assert.match(textOf(ask('/').text), sentence);
+// Another offer of the node, which nothing tells from the one of a wallet
+// before it is paid: one transfer leaves and comes back, and it is the last.
+putOffer(NODE_SECOND_OFFER);
+await waitFor('the transfer that comes back', async () => ({ done: node().payments.length === 8, reason: 'not sent' }), 30_000);
+report = await waitForStatus('the offer to be refused in its turn', (current) => current.state === 'own-offer', 30_000);
+const cameBack = report.lastTransfer.amountSat;
+assert.equal(node().balanceSat, cameBack);
+assert.ok(cameBack > 4900 && cameBack < 5000);
+for (let round = 0; round < 4; round += 1) {
+  receive(500);
+  await sleep(5000);
+}
+state = node();
+assert.equal(state.payments.length, 8, 'the balance left again after it came back');
+assert.equal(state.balanceSat, cameBack + 2000);
+assert.match(textOf(ask('/').text), sentence);
+// Nor after a restart of the transfer, once its start-up wait is over.
+docker('restart', sweep);
+await sleep(60_000);
+assert.equal(node().payments.length, 8, 'a transfer was sent after the restart');
+assert.equal(status().state, 'own-offer');
+assert.equal(events('transfer-came-back').length, 2);
+const ownLogs = sweepLogs() + docker('logs', dashboard);
+for (const text of [NODE_OFFER, NODE_SECOND_OFFER, NODE_OFFER.slice(20, 60), NODE_SECOND_OFFER.slice(20, 60)]) {
+  assert.ok(!ownLogs.includes(text), 'the logs contain an offer of the node');
+}
+// With the offer of the wallet back in the file, everything leaves.
+putOffer(TEST_OFFER);
+await waitFor('the balance to leave', async () => ({ done: node().balanceSat === 0, reason: 'not sent' }), 30_000);
+state = node();
+assert.equal(state.payments.length, 9);
+assert.deepEqual(state.payments.map((payment) => payment.form.offer).slice(7), [NODE_SECOND_OFFER, TEST_OFFER]);
+step(
+  'an offer of the node itself in the file: its own offer is never paid; another one costs one fee (' +
+    (5000 - cameBack) + ' sats), then nothing is sent for 80 s and a restart; the offer of the wallet takes the balance',
+);
 
 console.log('All transfer checks passed.');

@@ -472,27 +472,43 @@ assert.equal(docker('port', sweep).trim(), '');
 step('the transfer follows the payment events of phoenixd, listens on no port and reports: no offer, threshold 1000');
 
 // 21. An offer is put in place, the way the owner does: a file in the app
-// data. phoenixd's own offer is used: a real one, on testnet. phoenixd reads
-// it as an offer; a string that only looks like one is turned down.
-const offer = execIn(phoenixd, '/phoenix/phoenix-cli', 'getoffer');
-assert.match(offer, /^lno1[a-z0-9]{40,}$/);
+// data. Real ones, on testnet, made by phoenixd itself. The offer it gives
+// out for the node, with its "getoffer" command and in its log at each start,
+// is the one an owner could take for the offer of a wallet: phoenixd reads it
+// as an offer, and the transfer refuses it, since what is sent to it comes
+// back less the fee. A string that only looks like an offer is turned down.
+// Another offer, as "createoffer" makes them, stands for the one of a wallet.
+const ownOffer = execIn(phoenixd, '/phoenix/phoenix-cli', 'getoffer');
+assert.match(ownOffer, /^lno1[a-z0-9]{40,}$/);
+assert.ok(docker('logs', phoenixd).includes(ownOffer), 'phoenixd no longer prints its offer at start');
+const hintOf = (text) => text.slice(0, 10) + '...' + text.slice(-6);
 const putOffer = (text) =>
   docker(
     'run', '--rm', '--user', '1000:1000', '--volume', join(appData, 'data', 'sweep') + ':/offer', '--entrypoint', 'sh', image,
     '-c', 'umask 077 && printf "%s\\n" "$1" > /offer/offer', 'sh', text,
   );
+putOffer(ownOffer);
+const ownRefused = await waitForStatus('the offer of the node to be refused', (status) => status.offer.valid === true);
+assert.equal(ownRefused.state, 'own-offer');
+assert.deepEqual(ownRefused.offer, { present: true, valid: true, hint: hintOf(ownOffer) });
+assert.equal(ownRefused.lastTransfer, null);
+assert.match(
+  request('host', 'http://' + dashboardEnvironment.BIND_ADDRESS + ':' + dashboardEnvironment.PORT + '/').text,
+  /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
+);
+putOffer('lno1' + 'q'.repeat(120));
+const turnedDown = await waitForStatus('the false offer to be refused', (status) => status.state === 'invalid-offer');
+assert.deepEqual(turnedDown.offer, { present: true, valid: false, hint: 'lno1qqqqqq...qqqqqq' });
+const offer = execIn(phoenixd, '/phoenix/phoenix-cli', 'createoffer', '--description', 'e2e');
+assert.match(offer, /^lno1[a-z0-9]{40,}$/);
+assert.notEqual(offer, ownOffer);
 putOffer(offer);
-const hint = offer.slice(0, 10) + '...' + offer.slice(-6);
+const hint = hintOf(offer);
 const ready = await waitForStatus('the offer to be read', (status) => status.offer.valid === true);
 assert.deepEqual(ready.offer, { present: true, valid: true, hint });
 assert.equal(ready.state, 'below-threshold');
 assert.equal(ready.lastTransfer, null);
-putOffer('lno1' + 'q'.repeat(120));
-const turnedDown = await waitForStatus('the false offer to be refused', (status) => status.state === 'invalid-offer');
-assert.deepEqual(turnedDown.offer, { present: true, valid: false, hint: 'lno1qqqqqq...qqqqqq' });
-putOffer(offer);
-await waitForStatus('the offer to be read again', (status) => status.offer.valid === true);
-step('an offer file is read within seconds: phoenixd accepts its own offer and refuses a false one; nothing to send');
+step('an offer file is read within seconds: the offer of the node itself is refused, a false one too, another one is accepted; nothing to send');
 
 // 22. Spending is closed to the limited-access password, the one the page
 // and the LNURL server hold, and open to the one of the transfer. Nothing is
@@ -510,6 +526,26 @@ const withFullAccess = execIn(sweep, 'node', '-e', pay, offer);
 assert.notEqual(withFullAccess, '401');
 assert.notEqual(withFullAccess, '404');
 step('phoenixd refuses a payment to the page and to the LNURL server (401), not to the transfer (' + withFullAccess + ', no funds)');
+
+// 22b. The two questions the transfer asks to tell an offer of the node
+// itself, put to the real phoenixd by the code the app ships: which offer is
+// its own, and whether it received a given payment. It knows the invoice of
+// step 2 as one of its own, and has never heard of another payment hash.
+const ownOfferQuestions =
+  'const fs = require("node:fs");' +
+  'const password = /^http-password=(\\S+)$/m.exec(fs.readFileSync(process.env.PHOENIXD_CONF_FILE, "utf8"))[1];' +
+  'import("/app/sweep.mjs").then(async ({ PhoenixdClient }) => {' +
+  '  const client = new PhoenixdClient({ baseUrl: process.env.PHOENIXD_URL, password, timeoutMs: 10000, payTimeoutMs: 10000 });' +
+  '  const [own, unknown, ...offers] = process.argv.slice(1);' +
+  '  const ownOffer = await client.getOwnOffer();' +
+  '  console.log(JSON.stringify({ own: await client.hasReceived(own), unknown: await client.hasReceived(unknown),' +
+  '    offers: offers.map((text) => text === ownOffer) }));' +
+  '});';
+assert.deepEqual(
+  JSON.parse(execIn(sweep, 'node', '-e', ownOfferQuestions, invoice.paymentHash, sha256Hex('no such payment'), ownOffer, offer)),
+  { own: true, unknown: false, offers: [true, false] },
+);
+step('the real phoenixd tells the transfer which offer is its own, and which payment it received itself');
 
 // 23. The page answers the device, and the device alone. From the device its
 // address is reached from the first address of its network, which is where

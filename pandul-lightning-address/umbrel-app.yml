@@ -13,7 +13,7 @@ releaseNotes: >-
   The app now has a page: spendable balance, fee credit, how much the node can still receive, the last 20 donations with their comment, and the state of the automatic transfer.
 
 
-  New automatic transfer: once the balance reaches a threshold (1,000 sats by default, set on the page), all of it is sent to the BOLT12 offer of your own wallet. Nothing is sent until you put that offer in a file on the device, from the umbrelOS terminal.
+  New automatic transfer: once the balance reaches a threshold (1,000 sats by default, set on the page), all of it is sent to the BOLT12 offer of your own wallet. Nothing is sent until you put that offer in a file on the device, from the umbrelOS terminal. An offer of the node itself, such as the one phoenixd prints in its log, is refused.
 
 developer: Pandul
 website: https://pandul.fr

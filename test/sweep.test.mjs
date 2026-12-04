@@ -8,6 +8,8 @@ import { after, test } from 'node:test';
 import {
   FULL_PASSWORD,
   LIMITED_PASSWORD,
+  NODE_OFFER,
+  NODE_SECOND_OFFER,
   OTHER_OFFER,
   TEST_OFFER,
   sendAllAmountMsat,
@@ -266,6 +268,199 @@ test('the password is the last one phoenixd wrote in its file', () => {
   assert.equal(readPassword('http-password=short'), null);
   assert.equal(readPassword(''), null);
   assert.equal(readPassword(null), null);
+});
+
+// --- an offer of the node itself --------------------------------------------
+
+// A payment to an offer of the node comes back to the node, less the fee:
+// over the threshold again, it would leave again, until the fees have eaten
+// the balance down to the threshold.
+
+const lookups = (world) =>
+  world.fake.state.requests.filter((request) => request.path.startsWith('/payments/incoming/'));
+
+test('the offer phoenixd gives out for the node itself is never paid', async () => {
+  const world = await setup({ files: { offer: NODE_OFFER + '\n' }, phoenixd: { balanceSat: 5000 } });
+  const sweeper = world.started();
+  for (let minute = 0; minute < 30; minute += 1) {
+    assert.equal(await sweeper.check(), 'own-offer', 'minute ' + minute);
+    world.time.now += MINUTE;
+    if (minute % 10 === 0) world.fake.receive(700);
+  }
+  assert.equal(world.payments().length, 0);
+  assert.equal(world.fake.state.balanceSat, 5000 + 3 * 700);
+  const { hint } = readOffer(NODE_OFFER);
+  assert.deepEqual(world.status().offer, { present: true, valid: true, hint });
+  // Said once, with the two ends of the offer and no more.
+  assert.deepEqual(
+    world.logs.filter((entry) => entry.event === 'offer'),
+    [{ event: 'offer', hint, valid: true, own: true }],
+  );
+  assert.ok(!(JSON.stringify(world.logs) + world.files.status).includes(NODE_OFFER.slice(10, 40)));
+  // phoenixd is asked once per offer which one is its own, not at every check.
+  assert.equal(world.fake.state.requests.filter((request) => request.path === '/getoffer').length, 1);
+
+  // As a wallet shows it, in capitals: the same offer.
+  const capitals = await setup({ files: { offer: NODE_OFFER.toUpperCase() }, phoenixd: { balanceSat: 5000 } });
+  assert.equal(await capitals.started().check(), 'own-offer');
+  assert.equal(capitals.payments().length, 0);
+
+  // With the offer of the wallet in the file, the balance leaves.
+  world.files.offer = TEST_OFFER + '\n';
+  assert.equal(await sweeper.check(), 'sent');
+  assert.deepEqual(world.payments().map((payment) => payment.form.offer), [TEST_OFFER]);
+  assert.equal(world.fake.state.balanceSat, 0);
+});
+
+test('another offer of the node costs one fee, then nothing more is sent to it', async () => {
+  const world = await setup({ files: { offer: NODE_SECOND_OFFER + '\n' }, phoenixd: { balanceSat: 5000 } });
+  const sweeper = world.started();
+  // Nothing tells this offer from the one of a wallet before it is paid: the
+  // transfer leaves, and comes back less its fee.
+  assert.equal(await sweeper.check(), 'sent');
+  assert.equal(world.payments().length, 1);
+  const { amountSat, feeSat } = world.status().lastTransfer;
+  assert.equal(world.fake.state.balanceSat, amountSat);
+  assert.ok(amountSat > 4900 && feeSat > 0);
+
+  // The balance is over the threshold again. A day of checks, and of
+  // donations, sends nothing more.
+  for (let minute = 1; minute <= 24 * 60; minute += 1) {
+    world.time.now += MINUTE;
+    if (minute % 240 === 0) world.fake.receive(2000);
+    assert.equal(await sweeper.check(), 'own-offer', 'minute ' + minute);
+  }
+  assert.equal(world.payments().length, 1);
+  assert.equal(world.fake.state.balanceSat, amountSat + 6 * 2000);
+  assert.equal(world.logs.filter((entry) => entry.event === 'transfer-came-back').length, 1);
+  // phoenixd was asked once what became of that transfer.
+  assert.equal(lookups(world).length, 1);
+
+  // Nor after a restart: the status file names the transfer to ask about.
+  const successor = world.started();
+  assert.equal(await successor.check(), 'own-offer');
+  world.time.now += 7 * HOUR;
+  assert.equal(await successor.check(), 'own-offer');
+  assert.equal(world.payments().length, 1);
+  assert.equal(lookups(world).length, 2);
+
+  // Of the offer, the log and the status file hold the two ends and no more.
+  const said = JSON.stringify(world.logs) + world.files.status;
+  for (let start = 4; start + 16 <= NODE_SECOND_OFFER.length - 4; start += 8) {
+    assert.ok(!said.includes(NODE_SECOND_OFFER.slice(start, start + 16)), 'offer from ' + start);
+  }
+
+  // With the offer of the wallet in the file, the balance leaves, and the
+  // donations that follow as well.
+  world.files.offer = TEST_OFFER + '\n';
+  assert.equal(await successor.check(), 'sent');
+  assert.equal(world.fake.state.balanceSat, 0);
+  world.fake.receive(2000);
+  assert.equal(await successor.check(), 'sent');
+  assert.deepEqual(
+    world.payments().map((payment) => payment.form.offer),
+    [NODE_SECOND_OFFER, TEST_OFFER, TEST_OFFER],
+  );
+});
+
+test('a transfer to the node itself that is found late is not sent again either', async () => {
+  const hanging = () =>
+    setup({
+      files: { offer: NODE_SECOND_OFFER + '\n' },
+      phoenixd: { payOutcome: 'hang', balanceSat: 5000 },
+      config: { payTimeoutMs: 100 },
+    });
+
+  const world = await hanging();
+  const sweeper = world.started();
+  assert.equal(await sweeper.check(), 'sending');
+  // It goes through after the answer was given up, and comes back.
+  world.fake.settleHanging(true);
+  world.fake.state.payOutcome = 'sent';
+  assert.ok(world.fake.state.balanceSat > 4900);
+  world.time.now += MINUTE;
+  for (let round = 0; round < 10; round += 1) {
+    assert.equal(await sweeper.check(), 'own-offer');
+    world.time.now += MINUTE;
+  }
+  assert.equal(world.payments().length, 1);
+  assert.ok(world.logs.some((entry) => entry.event === 'transfer-sent' && entry.late === true));
+
+  // The same, with a restart and the offer of the wallet put in the file in
+  // between: what came back was sent to the former offer, and holds nothing
+  // against the new one.
+  const corrected = await hanging();
+  assert.equal(await corrected.started().check(), 'sending');
+  corrected.fake.settleHanging(true);
+  corrected.fake.state.payOutcome = 'sent';
+  corrected.files.offer = TEST_OFFER + '\n';
+  const successor = corrected.started();
+  corrected.time.now += MINUTE;
+  assert.equal(await successor.check(), 'sent');
+  assert.deepEqual(corrected.payments().map((payment) => payment.form.offer), [NODE_SECOND_OFFER, TEST_OFFER]);
+  assert.equal(corrected.fake.state.balanceSat, 0);
+});
+
+test('nothing is sent while phoenixd does not say whose offer it is', async () => {
+  const world = await setup({ phoenixd: { balanceSat: 5000, offerOutcome: 'refuse' } });
+  const sweeper = world.started();
+  for (let round = 0; round < 3; round += 1) {
+    assert.equal(await sweeper.check(), 'phoenixd-unreachable');
+    world.time.now += MINUTE;
+  }
+  assert.equal(world.status().detail, 'phoenixd answered HTTP 500');
+  assert.equal(world.payments().length, 0);
+  world.fake.state.offerOutcome = 'answer';
+  assert.equal(await sweeper.check(), 'sent');
+  assert.equal(world.payments().length, 1);
+
+  // Nor while it does not say what became of the last transfer.
+  const second = await setup({ files: { offer: NODE_SECOND_OFFER + '\n' }, phoenixd: { balanceSat: 5000 } });
+  const other = second.started();
+  assert.equal(await other.check(), 'sent');
+  second.fake.state.lookupOutcome = 'refuse';
+  for (let round = 0; round < 5; round += 1) {
+    second.time.now += MINUTE;
+    assert.equal(await other.check(), 'phoenixd-unreachable');
+  }
+  assert.equal(second.payments().length, 1);
+  second.fake.state.lookupOutcome = 'answer';
+  assert.equal(await other.check(), 'own-offer');
+  assert.equal(second.payments().length, 1);
+});
+
+test('a transfer that reached the wallet stops nothing, whichever way phoenixd says so', async () => {
+  // For a payment it never received phoenixd 0.9.3 answers 404; its source
+  // reads as if it answered 204, without a body.
+  for (const lookupOutcome of ['answer', 'no-content']) {
+    const world = await setup({ phoenixd: { balanceSat: 5000, lookupOutcome } });
+    const sweeper = world.started();
+    for (let round = 1; round <= 4; round += 1) {
+      assert.equal(await sweeper.check(), 'sent', lookupOutcome + ', transfer ' + round);
+      assert.equal(await sweeper.check(), 'below-threshold', lookupOutcome);
+      world.fake.receive(1500);
+    }
+    assert.equal(world.payments().length, 4);
+    // One question per transfer, not one per check.
+    assert.equal(lookups(world).length, 4);
+    assert.ok(!world.logs.some((entry) => entry.event === 'transfer-came-back'));
+  }
+});
+
+test('a transfer made up in the status file holds nothing against the offer', async () => {
+  const { mark } = readOffer(TEST_OFFER);
+  assert.ok(mark.length < 30 && !mark.includes(TEST_OFFER.slice(10, 26)));
+  for (const lastTransfer of [
+    { at: 1, amountSat: 1, feeSat: 1, paymentHash: 'zz', offer: mark },
+    { at: 1, amountSat: 1, feeSat: 1, paymentHash: ['a'.repeat(64)], offer: { mark } },
+    { at: 1, amountSat: 1, feeSat: 1, paymentHash: 'a'.repeat(64), offer: 'x'.repeat(5000) },
+    // Well formed, and unknown to phoenixd.
+    { at: 1, amountSat: 1, feeSat: 1, paymentHash: 'a'.repeat(64), offer: mark },
+  ]) {
+    const world = await setup({ phoenixd: { balanceSat: 5000 } });
+    world.files.status = JSON.stringify({ lastTransfer, unansweredOffer: { mark } });
+    assert.equal(await world.started().check(), 'sent', JSON.stringify(lastTransfer).slice(0, 80));
+  }
 });
 
 test('with phoenixd down the transfer waits and says so, then goes on', async () => {
@@ -611,11 +806,27 @@ test('of all the ways phoenixd has to spend, the transfer uses one', async () =>
   world.time.now += 2 * MINUTE;
   await sweeper.check();
 
-  const routes = new Set(world.fake.state.requests.map((request) => request.method + ' ' + request.path));
+  const routes = new Set(
+    world.fake.state.requests.map(
+      (request) => request.method + ' ' + request.path.replace(/^(\/payments\/incoming\/)[0-9a-f]{64}$/, '$1<hash>'),
+    ),
+  );
   assert.deepEqual(
     [...routes].sort(),
-    ['GET /getbalance', 'GET /getinfo', 'GET /payments/outgoing', 'POST /decodeoffer', 'POST /payoffer'],
+    [
+      'GET /getbalance',
+      'GET /getinfo',
+      'GET /getoffer',
+      'GET /payments/incoming/<hash>',
+      'GET /payments/outgoing',
+      'POST /decodeoffer',
+      'POST /payoffer',
+    ],
   );
+  // The two reads added to tell an offer of the node itself change nothing.
+  for (const request of world.fake.state.requests) {
+    if (request.method === 'GET') assert.deepEqual(request.form, {}, request.path);
+  }
   // In the source as well: one route that spends, written once.
   const spending = source.match(
     /\/(payinvoice|payoffer|paylnaddress|lnurlpay|lnurlwithdraw|lnurlauth|sendtoaddress|closechannel|bumpfee)\b/g,

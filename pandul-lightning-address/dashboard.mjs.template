@@ -120,6 +120,7 @@ export function parseThreshold(raw) {
 const SWEEP_STATES = new Set([
   'no-offer',
   'invalid-offer',
+  'own-offer',
   'no-password',
   'wrong-chain',
   'phoenixd-unreachable',
@@ -493,6 +494,14 @@ function transferState(model) {
         needsOffer: true,
         text: 'Off: the offer file does not hold a BOLT12 offer. Nothing is sent.',
       };
+    // The offer phoenixd prints for the node, or one it made: what is sent
+    // to it comes back to the node.
+    case 'own-offer':
+      return {
+        problem: true,
+        needsOffer: true,
+        text: 'Off: the offer file holds an offer of the node itself, not the offer of your wallet. Nothing is sent.',
+      };
     case 'no-password':
     case 'wrong-chain':
     case 'phoenixd-unreachable':
@@ -530,7 +539,10 @@ function transferSection(model, form) {
   const { sweep } = model;
   const state = transferState(model);
   const rows = [];
-  if (sweep?.offerHint) rows.push(row('Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'));
+  // The two ends of the offer name a destination only while it is one.
+  if (sweep?.offerHint) {
+    rows.push(row(state.needsOffer ? 'Offer in the file' : 'Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'));
+  }
   rows.push(
     row(
       'Last transfer',

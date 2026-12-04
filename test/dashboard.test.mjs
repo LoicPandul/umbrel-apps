@@ -192,6 +192,7 @@ test('each state of the transfer has its sentence', async () => {
   const sentences = {
     'no-offer': /Off: no offer file yet\. Nothing is sent until the offer of your wallet is in place\./,
     'invalid-offer': /Off: the offer file does not hold a BOLT12 offer\. Nothing is sent\./,
+    'own-offer': /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
     'no-password': /The transfer service cannot reach the node\. Nothing is sent\./,
     'wrong-chain': /The transfer service cannot reach the node\. Nothing is sent\./,
     'phoenixd-unreachable': /The transfer service cannot reach the node\. Nothing is sent\./,
@@ -219,6 +220,24 @@ test('each state of the transfer has its sentence', async () => {
   // A report that stopped coming is said to be old.
   world.files.status = sweepStatus(NOW - 10 * MINUTE);
   assert.match(textOf((await world.get('/')).text), /The transfer service has not reported since 30 Nov 2026,? (at )?11:49 UTC\./);
+});
+
+test('an offer of the node itself in the file is said, with where to put the right one', async () => {
+  const world = await setup();
+  world.files.status = sweepStatus(NOW, { state: 'own-offer' });
+  const page = (await world.get('/')).text;
+  const text = textOf(page);
+  assert.match(page, /<p class="notice problem">Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\.<\/p>/);
+  // Where the offer of the wallet goes, as when the file is missing.
+  assert.match(text, /write the BOLT12 offer of your wallet \(it starts with lno1\) to this file:/);
+  // The two ends of the offer of the file are there to tell it from the one
+  // of the wallet, and not as a destination.
+  assert.match(text, /Offer in the file lno1qgsqvg\.\.\.7xyfzr /);
+  assert.doesNotMatch(text, /Sends to/);
+
+  // While it sends, the same two ends name the destination.
+  world.files.status = sweepStatus(NOW);
+  assert.match(textOf((await world.get('/')).text), /Sends to lno1qgsqvg\.\.\.7xyfzr /);
 });
 
 // --- hostile text -----------------------------------------------------------

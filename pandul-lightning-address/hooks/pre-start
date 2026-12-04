@@ -1,22 +1,31 @@
 #!/usr/bin/env bash
 # umbrelOS runs this on the device, as root, before it starts the containers.
 #
-# An update copies no data directory: the one that holds the Nostr key is
-# created here, for the user the LNURL server runs as. Without it Docker
-# would create it for root, and the server could not store its key.
+# An update copies no data directory: the ones a new version needs are
+# created here, for the user the containers run as. Without it Docker would
+# create them for root, and the containers could not write to them.
+#
+#   nostr  the key of the zap receipts, written by the LNURL server
+#   tor    what Tor remembers between two starts, written by Tor
 
 set -euo pipefail
 
 APP_DIR="$(readlink -f "$(dirname "${BASH_SOURCE[0]}")/..")"
 DATA_ROOT="${APP_DATA_ROOT:-${APP_DIR}/data}"
-NOSTR_DIR="${DATA_ROOT}/nostr"
 
 # Never follow a link: this runs as root on a path the device user owns.
-if [[ -L "${DATA_ROOT}" || -L "${NOSTR_DIR}" ]]; then
-  echo "pre-start: ${NOSTR_DIR} is behind a symbolic link, left alone" >&2
+if [[ -L "${DATA_ROOT}" ]]; then
+  echo "pre-start: ${DATA_ROOT} is a symbolic link, left alone" >&2
   exit 0
 fi
 
-mkdir -p "${NOSTR_DIR}"
-chown --no-dereference 1000:1000 "${NOSTR_DIR}"
-chmod 700 "${NOSTR_DIR}"
+for name in nostr tor; do
+  directory="${DATA_ROOT}/${name}"
+  if [[ -L "${directory}" ]]; then
+    echo "pre-start: ${directory} is a symbolic link, left alone" >&2
+    continue
+  fi
+  mkdir -p "${directory}"
+  chown --no-dereference 1000:1000 "${directory}"
+  chmod 700 "${directory}"
+done

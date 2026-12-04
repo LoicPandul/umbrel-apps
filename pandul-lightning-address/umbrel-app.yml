@@ -2,7 +2,7 @@ manifestVersion: 1
 id: pandul-lightning-address
 category: bitcoin
 name: Lightning Address
-version: "1.1.0"
+version: "1.2.0"
 tagline: Receive Lightning payments at sats@pandul.fr
 description: >-
   Receives Lightning payments at sats@pandul.fr with phoenixd, a self-custodial Lightning node that manages its own channels and liquidity.
@@ -10,7 +10,10 @@ description: >-
 
   Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: >-
-  The address now takes Nostr zaps (NIP-57): a zap gets its own invoice, and a signed receipt is sent to Nostr relays once it is paid. The key that signs the receipts is created on the device at the first start and never leaves it.
+  Zap receipts now leave through Tor, and through nothing else: the Nostr relays see the address of a Tor exit, never the one of your device. The app runs its own Tor client for this, which no other app can use.
+
+
+  While Tor cannot be reached, no receipt is sent: it is tried again three times over about eleven minutes, then dropped. Payments are not affected.
 
 developer: Pandul
 website: https://pandul.fr
@@ -32,6 +35,8 @@ defaultShell: phoenixd
 # Kept out of the device backups: a new one can be issued at any time.
 backupIgnore:
   - data/tunnel/token
+  # What Tor downloads and remembers: it builds it again by itself.
+  - data/tor
 
 submitter: Pandul
 submission: https://github.com/LoicPandul/umbrel-apps

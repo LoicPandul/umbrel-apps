@@ -1,7 +1,8 @@
 // Second part of the end-to-end run: an installation that was updated, and a
 // zap whose invoice gets paid. phoenixd is a stand-in here (see
-// phoenixd-stand-in.mjs): no test can pay a real invoice without funds.
-// Everything else is the app as it ships.
+// phoenixd-stand-in.mjs): no test can pay a real invoice without funds, and
+// Tor is a plain SOCKS proxy (see ../helpers/socks.mjs). The LNURL server is
+// the one the app ships, here with no way to the Internet at all.
 //
 // Usage: node test/e2e/check-paid-zap.mjs <public-url> <compose-project> <app-data-directory>
 
@@ -62,9 +63,10 @@ const linesOf = (service) =>
     .filter((line) => line.startsWith('{'))
     .map((line) => JSON.parse(line));
 
-// 1. The update left no directory for the key: the hook created it, for the
-// user the server runs as, and the server stored its key there.
+// 1. The update left no directory for the key nor for Tor: the hook created
+// them, for the user the containers run as, and the server stored its key.
 assert.equal(statSync(join(appData, 'data', 'nostr')).mode & 0o777, 0o700);
+assert.equal(statSync(join(appData, 'data', 'tor')).mode & 0o777, 0o700);
 const lookup = await waitFor('lookup', async () => {
   const { status, body } = await getJson('/.well-known/lnurlp/sats');
   return { done: status === 200, value: body, reason: status };
@@ -76,6 +78,39 @@ assert.equal(docker('exec', lnurl, 'stat', '-c', '%a %u:%g', '/nostr').trim(), '
 assert.equal(docker('exec', lnurl, 'stat', '-c', '%a %u:%g %s', '/nostr/key').trim(), '600 1000:1000 65');
 const callback = new URL(lookup.callback);
 step('after an update: the hook created the key directory (700, uid 1000), receipt key ' + lookup.nostrPubkey);
+
+// The LNURL server has no way out of its own: every network it is on is
+// internal, it has no default route, and an address of the Internet (one
+// reserved for documentation, RFC 5737) cannot even be tried.
+const inspected = (id) => JSON.parse(docker('inspect', id))[0];
+const lnurlNetworks = Object.keys(inspected(lnurl).NetworkSettings.Networks).sort();
+assert.deepEqual(lnurlNetworks, ['default', 'phoenixd', 'tor', 'tunnel'].map((name) => project + '_' + name));
+for (const network of lnurlNetworks) {
+  assert.equal(JSON.parse(docker('network', 'inspect', network))[0].Internal, true, network);
+}
+const routes = docker('exec', lnurl, 'ip', 'route').trim().split('\n');
+assert.equal(routes.length, 4, routes.join(' | '));
+for (const route of routes) assert.match(route, /^10\.47\.83\.\d+\/29 dev |^\d+\.\d+\.\d+\.\d+\/\d+ dev /, route);
+assert.ok(!routes.some((route) => route.startsWith('default')), 'the LNURL server has a default route');
+const reach =
+  'const socket = require("node:net").connect({ host: process.argv[1], port: Number(process.argv[2]), timeout: 4000 });' +
+  'const end = (word) => { console.log(word); socket.destroy(); };' +
+  'socket.on("connect", () => end("open"));' +
+  'socket.on("timeout", () => end("timeout"));' +
+  'socket.on("error", (error) => end(error.code));';
+assert.equal(docker('exec', lnurl, 'node', '-e', reach, '192.0.2.1', '443').trim(), 'ENETUNREACH');
+// The proxy, and the relay on the network the two share, are within reach:
+// what follows shows which of the two ways the receipt takes.
+const torId = container('tor');
+const proxySide = inspected(torId).NetworkSettings.Networks[project + '_tor'].IPAddress;
+const proxyFarSide = inspected(torId).NetworkSettings.Networks[project + '_tor-out'].IPAddress;
+const relayNear = inspected(container('relay')).NetworkSettings.Networks[project + '_default'].IPAddress;
+assert.equal(docker('exec', lnurl, 'node', '-e', reach, proxySide, '9050').trim(), 'open');
+assert.equal(docker('exec', lnurl, 'node', '-e', reach, relayNear, '8443').trim(), 'open');
+const relayLines = () => linesOf('relay');
+const controls = relayLines().filter((line) => line.connection).length;
+assert.equal(controls, 1, 'the control connection to the relay does not show');
+step('the LNURL server has no route to the Internet (4 internal networks, no default route, ENETUNREACH); proxy and relay are within reach');
 
 // 2. A zap on an event. The request names the relay of the run and another
 // one, which is not on the list of the server.
@@ -150,12 +185,13 @@ assert.ok(!receipt.tags.some(([name]) => name === 'preimage'));
 step('the preimage is neither in the receipt nor in the logs');
 
 // 7. The other relay the zap request names was never contacted, the unpaid
-// zap got no receipt, and the paid one got a single receipt.
+// zap got no receipt, and the paid one got a single receipt, over a single
+// connection (besides the control of this script).
 await sleep(12_000);
 const asked = linesOf('phoenixd').filter((line) => line.asked);
 assert.ok(asked.some((line) => line.asked === unpaidInvoice.paymentHash), 'the unpaid invoice was never asked about');
 assert.equal(linesOf('relay').filter((line) => line.event).length, 1);
-assert.equal(linesOf('relay').filter((line) => line.connection).length, 1);
+assert.equal(linesOf('relay').filter((line) => line.connection).length, controls + 1);
 assert.deepEqual(
   linesOf('decoy').map((line) => Object.keys(line)[0]),
   ['listening'],
@@ -173,5 +209,60 @@ for (const value of [zap.pubkey, zap.id, zap.sig, ZAP_MESSAGE, answer.pr, receip
   assert.ok(!logs.includes(value), 'the logs contain a value they should not');
 }
 step('logs: one zap-receipt line with counts only');
+
+// 9. The receipt took the proxy and nothing else. The relay saw one
+// connection, from the far side of the proxy, although the server could
+// reach it on the network they share; the proxy was asked once, for the name
+// of the relay, by the server.
+const strip = (address) => address.replace(/^::ffff:/, '');
+const sources = () => relayLines().filter((line) => line.connection).slice(controls).map((line) => strip(line.connection));
+const asks = () => linesOf('tor').filter((line) => line.socks).map((line) => line.socks);
+const requests = () => asks().map(({ type, host, port, from }) => ({ type, host, port, from: strip(from) }));
+const lnurlSide = inspected(lnurl).NetworkSettings.Networks[project + '_tor'].IPAddress;
+const request = { type: 'name', host: 'relay.zaps.test', port: 8443, from: lnurlSide };
+assert.deepEqual(sources(), [proxyFarSide]);
+assert.deepEqual(requests(), [request]);
+step('the receipt reached the relay from the proxy (' + proxyFarSide + '), which was given the name ' + request.host + ' to resolve');
+
+// 10. The proxy is stopped, and a third zap gets paid: the receipt does not
+// leave. The relay, within reach of the server, sees no connection at all.
+docker('stop', torId);
+const lateZap = zapRequest({ amountMsat: PAID_MSAT, content: ZAP_MESSAGE + ' late', relays: ['wss://relay.zaps.test:8443'] });
+const late = await getJson(callback.pathname + query(lateZap, PAID_MSAT));
+assert.equal(late.status, 200, 'an invoice waits for the proxy');
+await waitFor('the receipt that cannot leave', async () => {
+  const text = lnurlLogs();
+  return { done: /"event":"zap-receipt","relays":1,"accepted":0\}/.test(text), reason: 'no failed try yet' };
+});
+assert.match(lnurlLogs(), /"event":"zap-relay-failed","relay":"relay\.zaps\.test:8443","reason":"(proxy unreachable|timeout, waiting for the proxy)"/);
+await sleep(5000);
+assert.deepEqual(sources(), [proxyFarSide], 'the relay was connected to while the proxy was stopped');
+assert.equal(relayLines().filter((line) => line.event).length, 1);
+assert.deepEqual(linesOf('decoy').map((line) => Object.keys(line)[0]), ['listening']);
+step('proxy stopped: the receipt of a paid zap is not sent, and the relay sees no connection');
+
+// 11. The proxy is back: the same receipt leaves at one of the next tries,
+// ten seconds then a minute after the first, through the proxy again.
+docker('start', torId);
+const second = await waitFor(
+  'the receipt, at a later try',
+  async () => {
+    const events = relayLines().filter((line) => line.event).map((line) => line.event);
+    return { done: events.length > 1, value: events[1], reason: 'no second event yet' };
+  },
+  90_000,
+);
+assert.equal(second.kind, 9735);
+assert.equal(second.tags.find(([name]) => name === 'description')[1], JSON.stringify(lateZap));
+assert.equal(second.id, nostrEventId(second));
+assert.deepEqual(sources(), [proxyFarSide, proxyFarSide]);
+assert.deepEqual(requests(), [request, request]);
+// Each try gave the proxy a name of its own: with Tor, a circuit of its own.
+const users = asks().map(({ user }) => user);
+for (const user of users) assert.match(user, /^[0-9a-f]{16}$/);
+assert.notEqual(users[0], users[1]);
+const laterTry = /"event":"zap-receipt","relays":1,"accepted":1,"attempt":([23])\}/.exec(lnurlLogs());
+assert.ok(laterTry, 'no log line for the try that went through');
+step('proxy back: the receipt left at try ' + laterTry[1] + ', through the proxy, under another name than the first receipt');
 
 console.log('All paid-zap checks passed.');

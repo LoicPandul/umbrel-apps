@@ -1,6 +1,10 @@
 # Third layer of the end-to-end run, for the one thing no test can do on a
 # real network without funds: an invoice that gets paid. A stand-in takes the
 # place of phoenixd, at its address on its private network.
+#
+# Nothing here needs the Internet any more, so the LNURL server is left with
+# no way to it: every network it is on becomes internal. A zap receipt can
+# then only leave through the proxy.
 # Used by test/e2e/testnet.sh on top of docker-compose.testnet.yml.
 
 services:
@@ -16,3 +20,18 @@ services:
       PASSWORD: ${APP_SEED}
     volumes: !override
       - ${E2E_TEST_DIR}:/test:ro
+
+  # A port cannot be published from an internal network: the stand-in of the
+  # tunnel gets one more network for it, which the LNURL server is not on.
+  tunnel:
+    networks:
+      edge:
+
+networks:
+  default:
+    internal: true
+  phoenixd:
+    internal: true
+  tunnel:
+    internal: true
+  edge:

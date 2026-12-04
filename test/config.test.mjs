@@ -168,6 +168,7 @@ test('zaps are off unless a key file is named, and then need relays', () => {
     ...base,
     NOSTR_KEY_FILE: '/nostr/key',
     NOSTR_RELAYS: 'wss://relay.example  wss://Other.Example/inbox,wss://relay.example:8443\nwss://relay.example/',
+    NOSTR_PROXY: 'socks5h://10.47.83.26:9050',
   });
   assert.equal(config.nostrKeyFile, '/nostr/key');
   assert.deepEqual(config.nostrRelays, [
@@ -181,6 +182,34 @@ test('zaps are off unless a key file is named, and then need relays', () => {
   assert.match(errorOf({ NOSTR_KEY_FILE: '/nostr/key' }), /NOSTR_RELAYS is required/);
   // Relays without a key file change nothing.
   assert.equal(loadConfig({ ...base, NOSTR_RELAYS: 'wss://relay.example' }).nostrKeyFile, '');
+});
+
+test('zaps need a proxy for their receipts, given as an address', () => {
+  const zaps = { NOSTR_KEY_FILE: '/nostr/key', NOSTR_RELAYS: 'wss://relay.example' };
+  assert.equal(loadConfig(base).nostrProxy, null);
+  assert.deepEqual(loadConfig({ ...base, ...zaps, NOSTR_PROXY: 'socks5h://10.47.83.26:9050' }).nostrProxy, {
+    host: '10.47.83.26',
+    port: 9050,
+  });
+  // No proxy, no zaps: the server does not start half configured.
+  assert.match(errorOf(zaps), /NOSTR_PROXY is required with NOSTR_KEY_FILE/);
+  assert.match(errorOf({ ...zaps, NOSTR_PROXY: ' ' }), /NOSTR_PROXY is required with NOSTR_KEY_FILE/);
+  for (const proxy of [
+    'socks5://10.47.83.26:9050',
+    'socks5h://tor:9050',
+    'socks5h://10.47.83.26',
+    '10.47.83.26:9050',
+    'http://10.47.83.26:9050',
+    'socks5h://[fd00::2]:9050',
+    'direct',
+    'none',
+  ]) {
+    assert.match(errorOf({ ...zaps, NOSTR_PROXY: proxy }), /NOSTR_PROXY must look like/, proxy);
+    // Refused even when zaps are off: a wrong value never passes unnoticed.
+    assert.match(errorOf({ NOSTR_PROXY: proxy }), /NOSTR_PROXY must look like/, proxy);
+  }
+  // A proxy without a key file changes nothing.
+  assert.equal(loadConfig({ ...base, NOSTR_PROXY: 'socks5h://10.47.83.26:9050' }).nostrKeyFile, '');
 });
 
 test('a relay is a domain name reached over TLS, nothing else', () => {
@@ -197,6 +226,9 @@ test('a relay is a domain name reached over TLS, nothing else', () => {
     'wss://[fd00::2]:443',
     'wss://localhost',
     'wss://phoenixd',
+    'wss://-relay.example',
+    'wss://relay-.example',
+    'wss://relay..example',
     'wss://user:password@relay.example',
     'wss://relay.example/?key=value',
     'wss://relay.example/#fragment',

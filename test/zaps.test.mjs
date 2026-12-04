@@ -1,9 +1,11 @@
 // Nostr zaps over real sockets: an HTTP client, the LNURL server, a stand-in
-// for phoenixd that can mark an invoice as paid, and a local relay.
+// for phoenixd that can mark an invoice as paid, and a local relay behind a
+// local SOCKS proxy, the only way the server has to it.
 
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 import { after, before, beforeEach, test } from 'node:test';
 
 import { fakeInvoice } from './helpers/fake-invoice.mjs';
@@ -19,6 +21,8 @@ import {
   sha256Hex,
 } from './helpers/load-server.mjs';
 import { attachRelay } from './helpers/relay.mjs';
+import { createSocksProxy } from './helpers/socks.mjs';
+import { throwawayCertificate, trustInThisProcess } from './helpers/tls.mjs';
 import { PAYER_KEY, RECEIPT_KEY, RECIPIENT, ZAPPED_EVENT, publicKeyOf, zapRequest } from './helpers/zap-request.mjs';
 
 const PASSWORD = 'limited-access-test-password';
@@ -97,9 +101,28 @@ function pay(invoice, completedAt = Date.now()) {
 
 // --- relay and server under test ---------------------------------------------
 
-const relayServer = createServer((request, response) => response.writeHead(404).end());
+const certificate = throwawayCertificate(['relay.test']);
+trustInThisProcess(certificate.cert);
+const relayServer = createTlsServer(certificate, (request, response) => response.writeHead(404).end());
 const relayEvents = attachRelay(relayServer);
+const relay = { connections: 0 };
+relayServer.on('connection', () => (relay.connections += 1));
 let relayUrl;
+// The proxy sends every name to this machine. It can be stopped and started
+// again at the same address.
+let socks = null;
+let proxy;
+async function startProxy(port = 0) {
+  socks = createSocksProxy({ route: ({ port: asked }) => ({ host: '127.0.0.1', port: asked }) });
+  await new Promise((resolve) => socks.listen(port, '127.0.0.1', resolve));
+  proxy = { host: '127.0.0.1', port: socks.address().port };
+}
+async function stopProxy() {
+  const server = socks;
+  socks = null;
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+}
 let phoenixdUrl;
 const running = [];
 const trackers = [];
@@ -134,6 +157,7 @@ async function start(env = {}, { zaps = true, role } = {}) {
       phoenixd: client,
       secretKey: RECEIPT_KEY,
       relays: [relayUrl],
+      proxy,
       log,
       clock: fastClock(),
     });
@@ -172,7 +196,8 @@ async function waitFor(condition, label, timeoutMs = 3000) {
 
 before(async () => {
   phoenixdUrl = 'http://' + (await listen(phoenixdServer));
-  relayUrl = 'ws://' + (await listen(relayServer));
+  relayUrl = 'wss://relay.test:' + (await listen(relayServer)).split(':')[1];
+  await startProxy();
 });
 
 beforeEach(async () => {
@@ -183,6 +208,9 @@ beforeEach(async () => {
   phoenixd.payments.clear();
   phoenixd.unknownStatus = 404;
   relayEvents.length = 0;
+  relay.connections = 0;
+  if (socks === null) await startProxy(proxy.port);
+  socks.requests.length = 0;
 });
 
 after(() => {
@@ -191,6 +219,7 @@ after(() => {
     server.close();
     server.closeAllConnections();
   }
+  socks?.close();
 });
 
 const invoiceCalls = () => phoenixd.calls.filter(({ path }) => path === '/createinvoice');
@@ -331,6 +360,55 @@ test('a zap request with a long message in any script fits in the URL', async ()
     const response = await get(callbackUrl(base, zapRequest({ content: character.repeat(255) })));
     assert.equal(response.status, 200, character);
   }
+});
+
+// --- the proxy ---------------------------------------------------------------
+
+test('the receipt of a paid zap reaches the relay through the proxy alone', async () => {
+  const { base } = await start();
+  const response = await get(callbackUrl(base, zapRequest()));
+  pay(response.json.pr);
+  await waitFor(() => relayEvents.length > 0, 'the receipt');
+  // One connection to the relay, the one the proxy made for the server, which
+  // gave it the name of the relay and no address.
+  assert.equal(relay.connections, 1);
+  assert.deepEqual(
+    socks.requests.map(({ type, host, port }) => [type, host, port]),
+    [['name', 'relay.test', Number(new URL(relayUrl).port)]],
+  );
+});
+
+test('with the proxy down a paid zap gets no receipt; once it is back, the receipt leaves', async () => {
+  const { base, logs } = await start();
+  await stopProxy();
+  const response = await get(callbackUrl(base, zapRequest()));
+  assert.equal(response.status, 200, 'the invoice does not wait for the proxy');
+  pay(response.json.pr);
+  await waitFor(() => logs.some((entry) => entry.event === 'zap-receipt'), 'the first try');
+  assert.deepEqual(
+    logs.filter((entry) => entry.event?.startsWith('zap-')),
+    [
+      { event: 'zap-relay-failed', relay: new URL(relayUrl).host, reason: 'proxy unreachable' },
+      { event: 'zap-receipt', relays: 1, accepted: 0 },
+    ],
+  );
+  await sleep(100);
+  assert.equal(relay.connections, 0, 'the relay was connected to without the proxy');
+  assert.deepEqual(relayEvents, []);
+
+  // The next tries come ten seconds, then a minute after the first, for a
+  // tracker whose clock runs fifty times faster: the second or the third
+  // finds the proxy back.
+  await startProxy(proxy.port);
+  await waitFor(() => relayEvents.length > 0, 'the receipt, at a later try', 5000);
+  await waitFor(() => logs.some((entry) => entry.accepted === 1), 'the log line of that try');
+  const { attempt } = logs.find((entry) => entry.accepted === 1);
+  assert.ok(attempt === 2 || attempt === 3, 'try ' + attempt);
+  assert.deepEqual(logs.find((entry) => entry.accepted === 1), { event: 'zap-receipt', relays: 1, accepted: 1, attempt });
+  assert.equal(relayEvents.length, 1);
+  assert.equal(relayEvents[0].kind, 9735);
+  assert.equal(relay.connections, 1);
+  assert.deepEqual(socks.requests.map(({ type, host }) => [type, host]), [['name', 'relay.test']]);
 });
 
 // --- refusals ----------------------------------------------------------------

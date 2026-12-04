@@ -86,7 +86,8 @@ async function run(env) {
   return { lines, output, port, statusPort, lookup, stop };
 }
 
-const ZAPS = { NOSTR_RELAYS: 'wss://relay.example wss://other.example' };
+// Nothing listens at the address of the proxy: no receipt leaves in these tests.
+const ZAPS = { NOSTR_RELAYS: 'wss://relay.example wss://other.example', NOSTR_PROXY: 'socks5h://127.0.0.1:9' };
 
 test('first start: the key is created, and its public key announced', async () => {
   const home = directory();
@@ -96,6 +97,7 @@ test('first start: the key is created, and its public key announced', async () =
   const enabled = server.lines().find((line) => line.event === 'nostr-enabled');
   assert.match(enabled.pubkey, /^[0-9a-f]{64}$/);
   assert.equal(enabled.relays, 2);
+  assert.equal(enabled.proxy, '127.0.0.1:9');
   assert.deepEqual(readdirSync(home), ['key']);
   assert.equal(statSync(keyFile).mode & 0o777, 0o600);
 
@@ -205,7 +207,32 @@ test('the hook creates the directory of the key for the server, after an update 
   assert.equal(statSync(join(app, 'data', 'nostr')).mode & 0o777, 0o700);
   assert.equal(readFileSync(join(app, 'data', 'nostr', 'key'), 'utf8'), 'kept\n');
   assert.equal(statSync(join(app, 'data', 'nostr', 'key')).mode & 0o777, 0o600);
-  assert.deepEqual(readdirSync(join(app, 'data')).sort(), ['nostr', 'phoenixd']);
+  assert.deepEqual(readdirSync(join(app, 'data')).sort(), ['nostr', 'phoenixd', 'tor']);
+});
+
+test('the hook creates the directory of Tor the same way, and leaves what Tor wrote', { skip: ownsAsDevice }, () => {
+  const app = appWithHook();
+  mkdirSync(join(app, 'data'), { recursive: true });
+  assert.equal(runHook(app).status, 0);
+  const created = statSync(join(app, 'data', 'tor'));
+  // Tor refuses a data directory that others can read.
+  assert.equal(created.mode & 0o777, 0o700);
+  assert.equal(created.uid, 1000);
+  assert.equal(created.gid, 1000);
+  writeFileSync(join(app, 'data', 'tor', 'state'), 'guards\n', { mode: 0o600 });
+  assert.equal(runHook(app).status, 0);
+  assert.equal(readFileSync(join(app, 'data', 'tor', 'state'), 'utf8'), 'guards\n');
+
+  // A link in place of one directory leaves the other one served.
+  const target = directory();
+  const other = appWithHook();
+  mkdirSync(join(other, 'data'));
+  symlinkSync(target, join(other, 'data', 'tor'));
+  const linked = runHook(other);
+  assert.equal(linked.status, 0);
+  assert.match(linked.stderr, /data\/tor is a symbolic link/);
+  assert.deepEqual(readdirSync(target), []);
+  assert.equal(statSync(join(other, 'data', 'nostr')).mode & 0o777, 0o700);
 });
 
 test('the hook follows the data directory umbrelOS names', { skip: ownsAsDevice }, () => {

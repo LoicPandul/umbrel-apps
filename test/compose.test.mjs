@@ -39,8 +39,8 @@ const membersOf = (network) => Object.keys(services).filter((name) => networksOf
 const addressOf = (name, network) => services[name]?.networks?.[network]?.ipv4_address;
 const mountsOf = (name) => (services[name]?.volumes ?? []).map((volume) => volume.source);
 
-test('the app has its three services', { skip }, () => {
-  assert.deepEqual(Object.keys(services).sort(), ['lnurl', 'phoenixd', 'tunnel']);
+test('the app has its four services', { skip }, () => {
+  assert.deepEqual(Object.keys(services).sort(), ['lnurl', 'phoenixd', 'tor', 'tunnel']);
 });
 
 test('every image is pinned by digest', { skip }, () => {
@@ -89,7 +89,7 @@ test('invoices are served to the tunnel only', { skip }, () => {
   assert.ok(environment.STATUS_PORT);
   assert.notEqual(environment.STATUS_PORT, environment.PORT ?? '8080');
   assert.match(text, new RegExp('^      APP_PORT: ' + environment.STATUS_PORT + '$', 'm'));
-  assert.deepEqual(networksOf('lnurl'), ['default', 'phoenixd', 'tunnel']);
+  assert.deepEqual(networksOf('lnurl'), ['default', 'phoenixd', 'tor', 'tunnel']);
   assert.equal(services.lnurl.networks.default?.aliases, undefined);
 });
 
@@ -97,6 +97,10 @@ test('each secret is mounted or passed where it is needed, nowhere else', { skip
   assert.deepEqual(mountsOf('phoenixd'), [APP_DATA_DIR + '/data/phoenixd']);
   assert.deepEqual(mountsOf('lnurl'), [APP_DATA_DIR + '/lnurl-server.mjs', APP_DATA_DIR + '/data/nostr']);
   assert.deepEqual(mountsOf('tunnel'), [APP_DATA_DIR + '/data/tunnel']);
+  // Tor holds its own state and nothing of the app.
+  assert.deepEqual(mountsOf('tor'), [APP_DATA_DIR + '/data/tor']);
+  assert.equal(services.tor.environment.HOME, '/tmp');
+  assert.deepEqual(Object.keys(services.tor.environment), ['HOME']);
   assert.equal(services.lnurl.volumes[0].read_only, true);
   assert.equal(services.tunnel.volumes[0].read_only, true);
   assert.equal(services.lnurl.read_only, true);
@@ -132,7 +136,7 @@ test('the invoices of a day of abuse stay small on the disk', { skip }, () => {
 });
 
 test('the containers that take requests have a memory ceiling', { skip }, () => {
-  for (const name of ['lnurl', 'tunnel']) {
+  for (const name of ['lnurl', 'tunnel', 'tor']) {
     assert.ok(Number(services[name].mem_limit) > 0, name);
   }
 });
@@ -170,9 +174,78 @@ test('zap receipts go to a short list of relays, by name and over TLS', { skip }
   assert.equal(new Set(relays).size, relays.length);
 });
 
+test('zap receipts have one way out: a Tor that the LNURL server alone can ask', { skip }, () => {
+  const { command } = services.tor;
+  const option = (name) => {
+    assert.equal(command.filter((word) => word === name).length, 1, name + ' is set once');
+    return command[command.indexOf(name) + 1];
+  };
+  // Off the network all apps share, like phoenixd and the tunnel.
+  assert.deepEqual(networksOf('tor'), ['tor', 'tor-out']);
+  assert.deepEqual(membersOf('tor'), ['lnurl', 'tor']);
+  assert.deepEqual(membersOf('tor-out'), ['tor']);
+  // The network of the SOCKS port leads nowhere else.
+  assert.equal(model.networks.tor.internal, true);
+
+  // The server is told the address Tor listens on, on that network, and Tor
+  // answers the address of the server and no other.
+  const tor = addressOf('tor', 'tor');
+  const lnurl = addressOf('lnurl', 'tor');
+  assert.ok(tor && lnurl);
+  assert.equal(services.lnurl.environment.NOSTR_PROXY, 'socks5h://' + tor + ':9050');
+  assert.equal(option('--SocksPort'), tor + ':9050');
+  assert.equal(option('--SocksPolicy'), 'accept ' + lnurl + ',reject *');
+  // Nobody drives this Tor, and it refuses a name resolved outside of it.
+  assert.equal(option('--ControlPort'), '0');
+  assert.equal(option('--SafeSocks'), '1');
+  assert.equal(option('--ClientOnly'), '1');
+  assert.equal(option('--DataDirectory'), services.tor.volumes[0].target);
+  // No other door: every option of the command line is one of these.
+  const names = command.filter((word) => word.startsWith('-'));
+  assert.deepEqual(names, [
+    '--DataDirectory', '--SocksPort', '--SocksPolicy', '--ControlPort',
+    '--SafeSocks', '--ClientOnly', '--AvoidDiskWrites', '--Log',
+  ]);
+  assert.equal(services.tor.user, '1000:1000');
+  assert.equal(services.tor.read_only, true);
+  // The image starts tor itself: its entry point is not replaced.
+  assert.ok(services.tor.entrypoint == null);
+
+  // The Tor that umbrelOS shares between all apps is not the one used.
+  assert.doesNotMatch(text, /TOR_PROXY|TOR_PASSWORD|10\.21\.21\./);
+});
+
+test('the networks of the app do not overlap', { skip }, () => {
+  const subnets = Object.entries(model.networks)
+    .filter(([name]) => name !== 'default')
+    .map(([name, network]) => [name, network.ipam.config[0].subnet]);
+  assert.deepEqual(subnets.map(([name]) => name).sort(), ['phoenixd', 'tor', 'tor-out', 'tunnel']);
+  const starts = subnets.map(([name, subnet]) => {
+    const match = /^10\.47\.83\.(\d+)\/29$/.exec(subnet);
+    assert.ok(match, name + ' is ' + subnet);
+    assert.equal(Number(match[1]) % 8, 0, subnet);
+    return Number(match[1]);
+  });
+  assert.equal(new Set(starts).size, starts.length);
+  // Every fixed address is inside the network it is given on.
+  for (const [name, service] of Object.entries(services)) {
+    for (const [network, membership] of Object.entries(service.networks)) {
+      const address = membership?.ipv4_address;
+      if (!address) continue;
+      const start = Number(/(\d+)\/29$/.exec(model.networks[network].ipam.config[0].subnet)[1]);
+      const last = Number(address.split('.')[3]);
+      assert.ok(last > start + 1 && last < start + 7, name + ' on ' + network + ': ' + address);
+    }
+  }
+  // Only the network of the SOCKS port is internal: the others need the Internet.
+  const internal = Object.entries(model.networks).filter(([, network]) => network.internal === true).map(([name]) => name);
+  assert.deepEqual(internal, ['tor']);
+});
+
 test('the server accepts the configuration of the compose file', { skip }, async () => {
   const { loadConfig } = await import('./helpers/load-server.mjs');
   const config = loadConfig(services.lnurl.environment);
+  assert.deepEqual(config.nostrProxy, { host: addressOf('tor', 'tor'), port: 9050 });
   assert.equal(config.nostrKeyFile, '/nostr/key');
   assert.deepEqual(
     config.nostrRelays.map((relay) => relay.replace(/\/$/, '')),

@@ -9,7 +9,8 @@
 import { createECDH, createHash, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { isIPv4, isIPv6 } from 'node:net';
+import { connect as tcpConnect, isIPv4, isIPv6 } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 import { pathToFileURL } from 'node:url';
 
 // ---------------------------------------------------------------------------
@@ -636,6 +637,9 @@ function envRate(env, prefix, defaults) {
   return { capacity, refillPerSecond: perMinute / 60 };
 }
 
+// A domain name: labels of letters, digits and hyphens.
+const DNS_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+
 // The relays zap receipts may be sent to. Names only, over TLS: the
 // certificate then ties each connection to the name written here, wherever
 // that name resolves to.
@@ -658,8 +662,8 @@ function envRelays(env, name) {
       url.search ||
       url.hash ||
       isIPv4(host) ||
-      host.startsWith('[') ||
-      !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(host)
+      !host.includes('.') ||
+      !DNS_NAME.test(host)
     ) {
       throw new ConfigError(name + ' takes wss:// URLs with a domain name, nothing else');
     }
@@ -704,6 +708,15 @@ export function loadConfig(env = process.env) {
   const nostrRelays = envRelays(env, 'NOSTR_RELAYS');
   if (nostrKeyFile && nostrRelays.length === 0) {
     throw new ConfigError('NOSTR_RELAYS is required with NOSTR_KEY_FILE');
+  }
+  // The receipts leave through this proxy, or do not leave.
+  const proxyText = envText(env, 'NOSTR_PROXY', '');
+  const nostrProxy = proxyText ? parseProxy(proxyText) : null;
+  if (proxyText && nostrProxy === null) {
+    throw new ConfigError('NOSTR_PROXY must look like socks5h://10.0.0.1:9050, with an IPv4 address');
+  }
+  if (nostrKeyFile && nostrProxy === null) {
+    throw new ConfigError('NOSTR_PROXY is required with NOSTR_KEY_FILE');
   }
 
   const metadata = buildMetadata({ identifier, description });
@@ -756,6 +769,7 @@ export function loadConfig(env = process.env) {
 
     nostrKeyFile,
     nostrRelays,
+    nostrProxy,
     // Known once the key file is read: see main().
     nostrPubkey: null,
   };
@@ -1163,62 +1177,391 @@ export function relayKey(text) {
   return url.host + url.pathname.replace(/\/+$/, '');
 }
 
-const RELAY_TIMEOUT_MS = 5000;
-const MAX_RELAY_MESSAGES = 5;
-const MAX_RELAY_MESSAGE_LENGTH = 4096;
+// ---------------------------------------------------------------------------
+// The way to the relays: a SOCKS5 proxy (RFC 1928), which on the device is
+// Tor, then TLS, then WebSocket (RFC 6455). There is no other way in this
+// file: no relay is ever connected to directly and no relay name is ever
+// resolved here. The proxy is given the name and resolves it at the far end,
+// so a relay sees the address of a Tor exit, never the one of the device.
+// ---------------------------------------------------------------------------
 
-// Sends one event to one relay. Resolves to true if the relay says it took
-// it, to false in every other case, and never rejects.
-export function publishToRelay(url, event, { timeoutMs = RELAY_TIMEOUT_MS, WebSocketImpl = WebSocket } = {}) {
-  return new Promise((resolve) => {
-    let socket = null;
-    let settled = false;
-    let messages = 0;
-    const finish = (accepted) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        socket?.close();
-      } catch {
-        // Already closed.
-      }
-      resolve(accepted);
+// Through Tor a connection takes a second or two, and up to a minute when
+// the relay turns away the first exits Tor tries.
+const RELAY_TIMEOUT_MS = 60_000;
+const MAX_RELAY_MESSAGES = 5;
+const MAX_RELAY_FRAMES = 16;
+const MAX_RELAY_MESSAGE_LENGTH = 4096;
+const MAX_HANDSHAKE_LENGTH = 4096;
+const WEBSOCKET_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const OPCODE_TEXT = 0x1;
+const OPCODE_CLOSE = 0x8;
+const OPCODE_PING = 0x9;
+const OPCODE_PONG = 0xa;
+const SOCKS_VERSION = 5;
+const SOCKS_NO_AUTHENTICATION = 0;
+const SOCKS_NAME_AND_PASSWORD = 2;
+const SOCKS_CONNECT = 1;
+const SOCKS_IPV4 = 1;
+const SOCKS_NAME = 3;
+const SOCKS_IPV6 = 4;
+
+// Why a relay did not take an event: one of a few fixed sentences, never
+// what the relay or the proxy said.
+export class RelayError extends Error {}
+
+// "socks5h://10.0.0.1:9050". The "h" is the one of curl: the proxy resolves
+// the names. The proxy itself is an address and not a name, so that nothing
+// is resolved to find it either. Null for anything else.
+export function parseProxy(text) {
+  const match = /^socks5h:\/\/(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(text);
+  if (!match || !isIPv4(match[1])) return null;
+  const port = Number(match[2]);
+  if (port < 1 || port > 65_535) return null;
+  return { host: match[1], port };
+}
+
+// Where a relay URL leads: a name, a port and a path. Names only: an address
+// would say that a name was resolved somewhere else than at the proxy.
+function relayTarget(text) {
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new RelayError('bad relay address');
+  }
+  const host = url.hostname;
+  if (
+    url.protocol !== 'wss:' ||
+    url.username ||
+    url.password ||
+    url.hash ||
+    host.length > 253 ||
+    isIPv4(host) ||
+    !DNS_NAME.test(host)
+  ) {
+    throw new RelayError('bad relay address');
+  }
+  const port = url.port === '' ? 443 : Number(url.port);
+  return { host, port, authority: url.host, path: url.pathname + url.search };
+}
+
+// The sockets of one conversation with a relay, so that its time limit can
+// close them all, whatever step it has reached.
+class Conversation {
+  constructor() {
+    this.sockets = [];
+    this.over = false;
+    // What it is waiting for, to say where the time ran out.
+    this.waitingFor = 'the proxy';
+  }
+
+  track(socket) {
+    // The step that waits on a socket reports its errors. Without a listener
+    // of its own, an error that comes later would stop the whole server.
+    socket.on('error', () => {});
+    if (this.over) {
+      socket.destroy();
+      throw new RelayError('timeout');
+    }
+    this.sockets.push(socket);
+    return socket;
+  }
+
+  end() {
+    this.over = true;
+    for (const socket of this.sockets) socket.destroy();
+  }
+}
+
+// Resolves to between `min` and `max` bytes of a stream, as soon as `min` of
+// them are there. Nothing more is taken out of the stream.
+function take(stream, min, max = min) {
+  return new Promise((resolve, reject) => {
+    const settle = (error, bytes) => {
+      stream.off('readable', attempt);
+      stream.off('end', closed);
+      stream.off('close', closed);
+      stream.off('error', closed);
+      if (error) reject(error);
+      else resolve(bytes);
     };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      socket = new WebSocketImpl(url);
-    } catch {
-      finish(false);
+    const closed = () => settle(new RelayError('connection closed'));
+    const attempt = () => {
+      // Asked for more than it holds, a stream gives nothing, unless it has
+      // ended: then it gives what is left, which is not enough.
+      const bytes = stream.read(Math.max(min, Math.min(stream.readableLength, max)));
+      if (bytes === null) return;
+      if (bytes.length < min) closed();
+      else settle(null, bytes);
+    };
+    if (stream.destroyed || stream.readableEnded) {
+      closed();
       return;
     }
-    socket.addEventListener('open', () => {
-      try {
-        socket.send(JSON.stringify(['EVENT', event]));
-      } catch {
-        finish(false);
-      }
+    stream.on('readable', attempt);
+    stream.on('end', closed);
+    stream.on('close', closed);
+    stream.on('error', closed);
+    attempt();
+  });
+}
+
+// Runs one step of a conversation; whatever goes wrong in it bears its name.
+async function step(conversation, waitingFor, reason, work) {
+  conversation.waitingFor = waitingFor;
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof RelayError && error.message === 'timeout') throw error;
+    throw new RelayError(reason);
+  }
+}
+
+// Never called: the proxy is an address. It is there so that a name could
+// not be resolved even by mistake.
+function refuseLookup(hostname, options, callback) {
+  callback(new Error('no name is resolved here'));
+}
+
+function connectToProxy(proxy, conversation) {
+  return new Promise((resolve, reject) => {
+    const socket = conversation.track(
+      tcpConnect({ host: proxy.host, port: proxy.port, lookup: refuseLookup }),
+    );
+    socket.once('connect', () => {
+      socket.off('error', reject);
+      socket.off('close', reject);
+      resolve(socket);
     });
-    socket.addEventListener('message', (message) => {
-      messages += 1;
-      const { data } = message;
-      if (typeof data !== 'string' || data.length > MAX_RELAY_MESSAGE_LENGTH) return finish(false);
-      let answer;
-      try {
-        answer = JSON.parse(data);
-      } catch {
-        return finish(false);
+    socket.once('error', reject);
+    socket.once('close', reject);
+  });
+}
+
+// Asks the proxy for a connection to a name: the request carries the name
+// itself (address type 3), and the proxy resolves it.
+async function askProxy(socket, { host, port }) {
+  socket.write(Buffer.from([SOCKS_VERSION, 2, SOCKS_NO_AUTHENTICATION, SOCKS_NAME_AND_PASSWORD]));
+  const choice = await take(socket, 2);
+  if (choice[0] !== SOCKS_VERSION) throw new RelayError('proxy failed');
+  if (choice[1] === SOCKS_NAME_AND_PASSWORD) {
+    // Tor checks neither the name nor the password: it gives each pair
+    // circuits of its own (RFC 1929, IsolateSOCKSAuth). A new pair at every
+    // try means another exit, when a relay turned the one before away. It
+    // is drawn at random, and says nothing of the device or of the zap.
+    const label = Buffer.from(randomBytes(8).toString('hex'), 'latin1');
+    socket.write(Buffer.concat([Buffer.from([1, label.length]), label, Buffer.from([label.length]), label]));
+    const granted = await take(socket, 2);
+    if (granted[0] !== 1 || granted[1] !== 0) throw new RelayError('proxy failed');
+  } else if (choice[1] !== SOCKS_NO_AUTHENTICATION) {
+    throw new RelayError('proxy failed');
+  }
+  const name = Buffer.from(host, 'latin1');
+  socket.write(
+    Buffer.concat([
+      Buffer.from([SOCKS_VERSION, SOCKS_CONNECT, 0, SOCKS_NAME, name.length]),
+      name,
+      Buffer.from([port >> 8, port & 0xff]),
+    ]),
+  );
+  const reply = await take(socket, 4);
+  if (reply[0] !== SOCKS_VERSION || reply[1] !== 0) throw new RelayError('proxy failed');
+  // The address the proxy connected from: read, and not used.
+  let length;
+  if (reply[3] === SOCKS_IPV4) length = 4;
+  else if (reply[3] === SOCKS_IPV6) length = 16;
+  else if (reply[3] === SOCKS_NAME) length = (await take(socket, 1))[0];
+  else throw new RelayError('proxy failed');
+  await take(socket, length + 2);
+}
+
+// TLS inside the connection the proxy opened. The certificate must be valid
+// for the name of the relay: what answers at the far end of the proxy is the
+// relay, or nothing is said to it.
+function secure(socket, host, conversation) {
+  return new Promise((resolve, reject) => {
+    const tls = conversation.track(
+      tlsConnect({
+        socket,
+        servername: host,
+        rejectUnauthorized: true,
+        minVersion: 'TLSv1.2',
+        ALPNProtocols: ['http/1.1'],
+      }),
+    );
+    tls.once('secureConnect', () => {
+      tls.off('error', reject);
+      tls.off('close', reject);
+      resolve(tls);
+    });
+    tls.once('error', reject);
+    tls.once('close', reject);
+  });
+}
+
+async function upgrade(stream, target) {
+  const key = randomBytes(16).toString('base64');
+  stream.write(
+    'GET ' + target.path + ' HTTP/1.1\r\n' +
+      'Host: ' + target.authority + '\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      'Sec-WebSocket-Key: ' + key + '\r\n' +
+      'Sec-WebSocket-Version: 13\r\n\r\n',
+  );
+  let head = Buffer.alloc(0);
+  let end = -1;
+  while (end === -1) {
+    if (head.length >= MAX_HANDSHAKE_LENGTH) throw new RelayError('handshake failed');
+    head = Buffer.concat([head, await take(stream, 1, MAX_HANDSHAKE_LENGTH - head.length)]);
+    end = head.indexOf('\r\n\r\n');
+  }
+  // A relay may speak right after its answer: that goes back to the stream.
+  if (head.length > end + 4) stream.unshift(head.subarray(end + 4));
+  const [status, ...lines] = head.subarray(0, end).toString('latin1').split('\r\n');
+  const headers = new Map();
+  for (const line of lines) {
+    const colon = line.indexOf(':');
+    if (colon > 0) headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim());
+  }
+  const accept = createHash('sha1').update(key + WEBSOCKET_GUID).digest('base64');
+  if (
+    !/^HTTP\/1\.1 101( |$)/.test(status) ||
+    headers.get('upgrade')?.toLowerCase() !== 'websocket' ||
+    headers.get('sec-websocket-accept') !== accept
+  ) {
+    throw new RelayError('handshake failed');
+  }
+}
+
+// One whole frame, masked as a client must.
+function clientFrame(opcode, payload) {
+  let header;
+  if (payload.length < 126) {
+    header = Buffer.from([0x80 | opcode, 0x80 | payload.length]);
+  } else if (payload.length < 65_536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  const mask = randomBytes(4);
+  const masked = Buffer.from(payload);
+  for (let index = 0; index < masked.length; index++) masked[index] ^= mask[index % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+
+// One frame of a relay. A frame longer than an answer can be is refused
+// before any of it is read.
+async function readFrame(stream) {
+  const [first, second] = await take(stream, 2);
+  // No extension was asked for, and a server never masks.
+  if ((first & 0x70) !== 0 || (second & 0x80) !== 0) throw new RelayError('no answer');
+  let length = second & 0x7f;
+  if (length === 126) length = (await take(stream, 2)).readUInt16BE(0);
+  else if (length === 127) throw new RelayError('no answer');
+  if (length > MAX_RELAY_MESSAGE_LENGTH) throw new RelayError('no answer');
+  const payload = length === 0 ? Buffer.alloc(0) : await take(stream, length);
+  return { final: (first & 0x80) !== 0, opcode: first & 0x0f, payload };
+}
+
+// Opens the way to a relay, up to where messages can be exchanged.
+async function reach(url, { proxy, conversation }) {
+  const target = relayTarget(url);
+  if (proxy === null) throw new RelayError('no proxy');
+  const socket = await step(conversation, 'the proxy', 'proxy unreachable', () => connectToProxy(proxy, conversation));
+  // The longest wait through Tor: a circuit is built, and its exit resolves
+  // the name and connects to the relay.
+  await step(conversation, 'the proxy to reach the relay', 'proxy failed', () => askProxy(socket, target));
+  const stream = await step(conversation, 'TLS', 'tls failed', () => secure(socket, target.host, conversation));
+  await step(conversation, 'the handshake', 'handshake failed', () => upgrade(stream, target));
+  return stream;
+}
+
+// Hands one event to one relay and waits for what the relay says about it.
+async function converse(url, event, { proxy, conversation }) {
+  const stream = await reach(url, { proxy, conversation });
+  stream.write(clientFrame(OPCODE_TEXT, Buffer.from(JSON.stringify(['EVENT', event]), 'utf8')));
+  return step(conversation, 'the answer', 'no answer', async () => {
+    let messages = 0;
+    for (let frames = 0; frames < MAX_RELAY_FRAMES; frames++) {
+      const frame = await readFrame(stream);
+      if (frame.opcode === OPCODE_PING) {
+        stream.write(clientFrame(OPCODE_PONG, frame.payload));
+        continue;
       }
+      if (frame.opcode === OPCODE_PONG) continue;
+      // A closing frame, a binary one or a message in several frames: an
+      // answer about an event is none of these.
+      if (frame.opcode !== OPCODE_TEXT || !frame.final) break;
+      messages += 1;
+      const answer = JSON.parse(frame.payload.toString('utf8'));
       // A relay may greet or ask for authentication first: wait for the
       // answer about this event, but not for long.
       if (Array.isArray(answer) && answer[0] === 'OK' && answer[1] === event.id) {
-        return finish(answer[2] === true);
+        stream.write(clientFrame(OPCODE_CLOSE, Buffer.from([0x03, 0xe8])));
+        // A relay that turns the event down because it holds it already
+        // holds it: another relay passed it on, or an earlier try got there.
+        return answer[2] === true || (typeof answer[3] === 'string' && answer[3].startsWith('duplicate:'));
       }
-      if (messages >= MAX_RELAY_MESSAGES) finish(false);
-    });
-    socket.addEventListener('error', () => finish(false));
-    socket.addEventListener('close', () => finish(false));
+      if (messages >= MAX_RELAY_MESSAGES) break;
+    }
+    throw new RelayError('no answer');
   });
+}
+
+// Runs one conversation under a time limit, and closes its sockets whatever
+// happens. Resolves to { value } or to { reason }, and never rejects.
+function within(timeoutMs, work) {
+  return new Promise((resolve) => {
+    const conversation = new Conversation();
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      conversation.end();
+      resolve(outcome);
+    };
+    const timer = setTimeout(() => finish({ reason: 'timeout, waiting for ' + conversation.waitingFor }), timeoutMs);
+    work(conversation).then(
+      (value) => finish({ value }),
+      (error) => finish({ reason: error instanceof RelayError ? error.message : 'unexpected failure' }),
+    );
+  });
+}
+
+// Sends one event to one relay, through the proxy. Resolves to true if the
+// relay says it took it, to false in every other case, and never rejects.
+// `onFailure` is told why, in a few fixed words.
+export async function publishToRelay(
+  url,
+  event,
+  { proxy = null, timeoutMs = RELAY_TIMEOUT_MS, onFailure = () => {} } = {},
+) {
+  const outcome = await within(timeoutMs, (conversation) => converse(url, event, { proxy, conversation }));
+  if (outcome.value === true) return true;
+  try {
+    onFailure(outcome.reason ?? 'relay refused');
+  } catch {
+    // Telling why never changes the outcome.
+  }
+  return false;
+}
+
+// Says whether a relay answers through the proxy, and sends it nothing: the
+// same way as a receipt, up to the point where the receipt would be sent.
+export async function reachRelay(url, { proxy = null, timeoutMs = RELAY_TIMEOUT_MS } = {}) {
+  const outcome = await within(timeoutMs, async (conversation) => {
+    await reach(url, { proxy, conversation });
+    return true;
+  });
+  return outcome.value === true ? { reached: true } : { reached: false, reason: outcome.reason };
 }
 
 // Seconds between two looks at an invoice, from the moment it is handed out:
@@ -1228,19 +1571,35 @@ const ZAP_POLL_LAST_DELAY_SECONDS = 60;
 const ZAP_POLLS_PER_TICK = 8;
 const MAX_PENDING_ZAPS = 256;
 
+// A receipt that a relay did not take is sent to that relay again, after
+// these delays in seconds, then given up. Each try takes another circuit:
+// some relays turn away part of the exits of Tor, and Tor may be starting.
+const ZAP_RETRY_DELAYS_SECONDS = [10, 60, 600];
+// Receipts leave side by side, up to this many at a time: a relay that does
+// not answer through Tor holds one of them for a minute, never the others.
+const MAX_RECEIPTS_IN_FLIGHT = 16;
+const MAX_WAITING_RECEIPTS = 64;
+
 // Remembers the zap requests whose invoice is not paid yet, asks phoenixd
 // about them one at a time, and publishes a receipt for each one paid. All
-// of it lives in memory: after a restart the pending zaps get no receipt.
+// of it lives in memory: after a restart the pending zaps get no receipt,
+// and a receipt that was waiting for another try is not sent again.
 export class ZapTracker {
   constructor({
     phoenixd,
     secretKey,
     relays,
+    proxy = null,
     log = () => {},
     clock = Date.now,
-    publish = publishToRelay,
+    publish = null,
     maxPending = MAX_PENDING_ZAPS,
+    maxWaiting = MAX_WAITING_RECEIPTS,
   }) {
+    // No proxy, no receipts: there is no direct way to fall back on.
+    if (publish === null && proxy === null) {
+      throw new Error('zap receipts are published through a proxy, and none is set');
+    }
     this.phoenixd = phoenixd;
     this.secretKey = secretKey;
     this.publicKey = schnorrPublicKey(secretKey).toString('hex');
@@ -1252,10 +1611,21 @@ export class ZapTracker {
     }
     this.log = log;
     this.clock = clock;
-    this.publish = publish;
+    this.publish =
+      publish ??
+      ((url, event) =>
+        publishToRelay(url, event, {
+          proxy,
+          // The relay is one of the configuration, the reason one of a few
+          // fixed sentences: nothing of the payer or of the event.
+          onFailure: (reason) => this.log({ event: 'zap-relay-failed', relay: relayKey(url), reason }),
+        }));
     this.maxPending = maxPending;
+    this.maxWaiting = maxWaiting;
     this.pending = new Map();
+    this.waiting = [];
     this.busy = false;
+    this.inFlight = 0;
     this.timer = null;
   }
 
@@ -1285,20 +1655,25 @@ export class ZapTracker {
     return named.size > 0 ? [...named] : this.relays;
   }
 
+  // Looks at the invoices that are due, then sends the receipts that are. It
+  // resolves once the receipts it sent are answered for; the next tick does
+  // not wait for it, so a slow relay holds back neither looks nor receipts.
   async tick() {
-    if (this.busy) return;
-    this.busy = true;
-    try {
-      const now = this.clock();
-      const due = [];
-      for (const [paymentHash, entry] of this.pending) {
-        if (entry.dueAtMs <= now) due.push([paymentHash, entry]);
-        if (due.length >= ZAP_POLLS_PER_TICK) break;
+    if (!this.busy) {
+      this.busy = true;
+      try {
+        const now = this.clock();
+        const due = [];
+        for (const [paymentHash, entry] of this.pending) {
+          if (entry.dueAtMs <= now) due.push([paymentHash, entry]);
+          if (due.length >= ZAP_POLLS_PER_TICK) break;
+        }
+        for (const [paymentHash, entry] of due) await this.look(paymentHash, entry);
+      } finally {
+        this.busy = false;
       }
-      for (const [paymentHash, entry] of due) await this.look(paymentHash, entry);
-    } finally {
-      this.busy = false;
     }
+    await this.deliver();
   }
 
   async look(paymentHash, entry) {
@@ -1310,7 +1685,7 @@ export class ZapTracker {
     }
     if (payment?.paid) {
       this.pending.delete(paymentHash);
-      await this.receipt(entry, payment.paidAtSeconds ?? Math.floor(this.clock() / 1000));
+      this.receipt(entry, payment.paidAtSeconds ?? Math.floor(this.clock() / 1000));
       return;
     }
     // One look after the expiry, for a payment that landed at the last second.
@@ -1323,25 +1698,79 @@ export class ZapTracker {
     entry.dueAtMs = this.clock() + delay * 1000;
   }
 
-  async receipt(entry, paidAtSeconds) {
+  // Signs the receipt of a paid zap and puts it in the queue of the receipts
+  // to send.
+  receipt(entry, paidAtSeconds) {
+    let event;
     try {
-      const event = buildZapReceipt({
+      event = buildZapReceipt({
         zap: entry.zap,
         invoice: entry.invoice,
         paidAtSeconds,
         secretKey: this.secretKey,
       });
-      const targets = this.targets(entry.zap);
-      const results = await Promise.all(targets.map((url) => this.publish(url, event)));
-      // Neither the payer nor the event is named: counts only.
-      this.log({
-        event: 'zap-receipt',
-        relays: targets.length,
-        accepted: results.filter((accepted) => accepted === true).length,
-      });
     } catch (error) {
       this.log({ event: 'zap-receipt-failed', error: error.message });
+      return;
     }
+    this.wait({ event, targets: this.targets(entry.zap), attempt: 0, dueAtMs: this.clock() });
+  }
+
+  wait(job) {
+    this.waiting.push(job);
+    // When full, the one that has had the most tries goes first, and of
+    // those the oldest: a receipt that was never tried is the last to go.
+    while (this.waiting.length > this.maxWaiting) {
+      let most = 0;
+      for (let index = 1; index < this.waiting.length; index++) {
+        if (this.waiting[index].attempt > this.waiting[most].attempt) most = index;
+      }
+      const [dropped] = this.waiting.splice(most, 1);
+      this.log({ event: 'zap-receipt-abandoned', relays: dropped.targets.length, reason: 'too many receipts waiting' });
+    }
+  }
+
+  async deliver() {
+    const now = this.clock();
+    const due = [];
+    const later = [];
+    for (const job of this.waiting) {
+      if (job.dueAtMs <= now && this.inFlight + due.length < MAX_RECEIPTS_IN_FLIGHT) due.push(job);
+      else later.push(job);
+    }
+    this.waiting = later;
+    this.inFlight += due.length;
+    await Promise.all(
+      due.map(async (job) => {
+        try {
+          await this.send(job);
+        } finally {
+          this.inFlight -= 1;
+        }
+      }),
+    );
+  }
+
+  async send(job) {
+    let results;
+    try {
+      results = await Promise.all(job.targets.map((url) => this.publish(url, job.event)));
+    } catch (error) {
+      this.log({ event: 'zap-receipt-failed', error: error.message });
+      return;
+    }
+    const missed = job.targets.filter((url, index) => results[index] !== true);
+    // Neither the payer nor the event is named: counts only.
+    const line = { event: 'zap-receipt', relays: job.targets.length, accepted: job.targets.length - missed.length };
+    if (job.attempt > 0) line.attempt = job.attempt + 1;
+    this.log(line);
+    if (missed.length === 0) return;
+    const delay = ZAP_RETRY_DELAYS_SECONDS[job.attempt];
+    if (delay === undefined) {
+      this.log({ event: 'zap-receipt-abandoned', relays: missed.length, reason: 'no relay took it' });
+      return;
+    }
+    this.wait({ event: job.event, targets: missed, attempt: job.attempt + 1, dueAtMs: this.clock() + delay * 1000 });
   }
 
   start(intervalMs = 1000) {
@@ -1355,6 +1784,11 @@ export class ZapTracker {
   stop() {
     if (this.timer !== null) clearInterval(this.timer);
     this.timer = null;
+    // The receipts live in memory: the ones that wait for another try go
+    // with the process, and so may the ones on their way. Counts only.
+    if (this.waiting.length + this.inFlight > 0) {
+      this.log({ event: 'zap-receipts-unsent', waiting: this.waiting.length, sending: this.inFlight });
+    }
   }
 }
 
@@ -1696,6 +2130,7 @@ function main() {
         phoenixd,
         secretKey: loadNostrKey(config.nostrKeyFile),
         relays: config.nostrRelays,
+        proxy: config.nostrProxy,
         log: logLine,
       });
     } catch (error) {
@@ -1708,7 +2143,12 @@ function main() {
   // Announced only once the key is there to sign with.
   if (zaps !== null) {
     config = { ...config, nostrPubkey: zaps.publicKey };
-    logLine({ event: 'nostr-enabled', pubkey: zaps.publicKey, relays: config.nostrRelays.length });
+    logLine({
+      event: 'nostr-enabled',
+      pubkey: zaps.publicKey,
+      relays: config.nostrRelays.length,
+      proxy: config.nostrProxy.host + ':' + config.nostrProxy.port,
+    });
     zaps.start();
   }
   const listeners = [

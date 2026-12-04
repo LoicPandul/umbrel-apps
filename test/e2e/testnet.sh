@@ -6,9 +6,14 @@
 #    compose up), asks the LNURL server for an invoice and for the invoice of
 #    a Nostr zap, and has phoenixd decode them. A local stand-in takes the
 #    place of the tunnel; no account is needed.
-# 2. Updates an installation that has no directory for the Nostr key, then
-#    runs the app with a stand-in for phoenixd that marks an invoice as paid:
-#    the zap receipt must reach the local relay, signed.
+# 2. Updates an installation that has no directory for the Nostr key nor for
+#    Tor, then runs the app with a stand-in for phoenixd that marks an invoice
+#    as paid, and with no way to the Internet for the LNURL server: the zap
+#    receipt must reach the local relay, signed, through the proxy alone, and
+#    must not leave at all while the proxy is stopped.
+#
+# Tor itself is not started: a local SOCKS proxy takes its place. The run with
+# the real Tor is test/e2e/tor.sh.
 #
 # Usage: test/e2e/testnet.sh [work-directory]
 # Needs docker compose, envsubst, openssl and node. Removes its containers,
@@ -84,11 +89,11 @@ cleanup
 # --- 2. An updated installation, and a zap that gets paid ---------------------
 
 # What an update leaves: the data directory of the version before, which has
-# no directory for the Nostr key. An update copies none.
-mkdir -p "${WORK}/updated/app-data"
+# no directory for the Nostr key nor for Tor. An update copies none.
+mkdir -p "${WORK}/updated/app-data" "${WORK}/updated/not-copied-by-an-update"
 cp -a "${REPO}/${APP}" "${WORK}/updated/app-data/"
 export APP_DATA_DIR="${WORK}/updated/app-data/${APP}"
-mv "${APP_DATA_DIR}/data/nostr" "${WORK}/updated/not-copied-by-an-update"
+mv "${APP_DATA_DIR}/data/nostr" "${APP_DATA_DIR}/data/tor" "${WORK}/updated/not-copied-by-an-update/"
 prepare_app
 
 LAYERS=(docker-compose.testnet.yml docker-compose.paid-zap.yml)

@@ -13,10 +13,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, test } from 'node:test';
+import { after, before, test } from 'node:test';
 
 import {
   LnurlError,
@@ -35,6 +35,8 @@ import {
   zapSignatureIsValid,
 } from './helpers/load-server.mjs';
 import { attachRelay } from './helpers/relay.mjs';
+import { createSocksProxy } from './helpers/socks.mjs';
+import { throwawayCertificate, trustInThisProcess } from './helpers/tls.mjs';
 import {
   PAYER_KEY,
   RECEIPT_KEY,
@@ -405,22 +407,37 @@ test('relays are compared by host and path', () => {
   }
 });
 
+// The relays are reached the only way the server has: through a SOCKS proxy,
+// here a local one that sends every name to this machine, and over TLS, with
+// a certificate made for this run.
+const certificate = throwawayCertificate(['relay.test']);
+trustInThisProcess(certificate.cert);
+const socks = createSocksProxy({ route: ({ port }) => ({ host: '127.0.0.1', port }) });
+let proxy;
+before(async () => {
+  await new Promise((resolve) => socks.listen(0, '127.0.0.1', resolve));
+  proxy = { host: '127.0.0.1', port: socks.address().port };
+});
+
 const servers = [];
 after(() => {
   for (const server of servers) server.closeAllConnections?.();
   for (const server of servers) server.close();
+  socks.close();
 });
 
 function startRelay(options) {
-  const server = createServer((request, response) => response.writeHead(404).end());
+  const server = createServer(certificate, (request, response) => response.writeHead(404).end());
   servers.push(server);
   const events = attachRelay(server, options);
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
-      resolve({ url: 'ws://127.0.0.1:' + server.address().port, events, server });
+      resolve({ url: 'wss://relay.test:' + server.address().port, events, server });
     });
   });
 }
+
+const publish = (url, event, options = {}) => publishToRelay(url, event, { proxy, ...options });
 
 const sampleReceipt = () =>
   buildZapReceipt({
@@ -433,7 +450,7 @@ const sampleReceipt = () =>
 test('an event is sent to a relay, which takes it', async () => {
   const relay = await startRelay();
   const receipt = sampleReceipt();
-  assert.equal(await publishToRelay(relay.url, receipt), true);
+  assert.equal(await publish(relay.url, receipt), true);
   assert.deepEqual(relay.events, [receipt]);
 });
 
@@ -442,31 +459,31 @@ test('a relay may talk first: its answer about the event is the one that counts'
     greeting: [['AUTH', 'challenge'], ['NOTICE', 'hello']],
     answer: (event) => [['OK', 'ff'.repeat(32), true, ''], ['OK', event.id, true, '']],
   });
-  assert.equal(await publishToRelay(relay.url, sampleReceipt()), true);
+  assert.equal(await publish(relay.url, sampleReceipt()), true);
 });
 
 test('a relay that refuses, babbles, stays silent or is not there counts as a failure', async () => {
   const refusing = await startRelay({ answer: (event) => [['OK', event.id, false, 'blocked: no']] });
-  assert.equal(await publishToRelay(refusing.url, sampleReceipt()), false);
+  assert.equal(await publish(refusing.url, sampleReceipt()), false);
 
   const babbling = await startRelay({ answer: () => Array.from({ length: 10 }, () => ['NOTICE', 'x']) });
-  assert.equal(await publishToRelay(babbling.url, sampleReceipt()), false);
+  assert.equal(await publish(babbling.url, sampleReceipt()), false);
 
   const garbled = await startRelay({ answer: () => ['not json'] });
-  assert.equal(await publishToRelay(garbled.url, sampleReceipt()), false);
+  assert.equal(await publish(garbled.url, sampleReceipt()), false);
 
   const oversized = await startRelay({ answer: (event) => [['OK', event.id, true, 'x'.repeat(5000)]] });
-  assert.equal(await publishToRelay(oversized.url, sampleReceipt()), false);
+  assert.equal(await publish(oversized.url, sampleReceipt()), false);
 
   const silent = await startRelay({ answer: () => [] });
   const startedAt = Date.now();
-  assert.equal(await publishToRelay(silent.url, sampleReceipt(), { timeoutMs: 300 }), false);
+  assert.equal(await publish(silent.url, sampleReceipt(), { timeoutMs: 300 }), false);
   assert.ok(Date.now() - startedAt < 2000, 'waited past the time limit');
 
   const closed = await startRelay();
   await new Promise((resolve) => closed.server.close(resolve));
-  assert.equal(await publishToRelay(closed.url, sampleReceipt(), { timeoutMs: 2000 }), false);
-  assert.equal(await publishToRelay('not a url', sampleReceipt(), { timeoutMs: 300 }), false);
+  assert.equal(await publish(closed.url, sampleReceipt(), { timeoutMs: 2000 }), false);
+  assert.equal(await publish('not a url', sampleReceipt(), { timeoutMs: 300 }), false);
 });
 
 // --- tracker ---------------------------------------------------------------------
@@ -549,8 +566,21 @@ test('a paid invoice gets one receipt, on every relay, dated when it was paid', 
   assert.deepEqual(state.published[1].event, receipt);
   assert.deepEqual(state.logs, [{ event: 'zap-receipt', relays: 2, accepted: 1 }]);
   assert.equal(tracker.pending.size, 0);
+  // The relay that took it never gets it again. The other one is tried three
+  // more times, 10 seconds, 1 minute and 10 minutes apart, then given up.
   for (let second = 0; second < 200; second++) await advance(1);
-  assert.equal(state.published.length, 2, 'the receipt was sent again');
+  assert.deepEqual(state.published.slice(2).map(({ url }) => url), ['wss://down.example', 'wss://down.example']);
+  for (let second = 0; second < 3600; second += 10) await advance(10);
+  assert.deepEqual(state.published.slice(2).map(({ url }) => url), Array(3).fill('wss://down.example'));
+  for (const { event: sent } of state.published) assert.deepEqual(sent, receipt);
+  assert.deepEqual(state.logs, [
+    { event: 'zap-receipt', relays: 2, accepted: 1 },
+    { event: 'zap-receipt', relays: 1, accepted: 0, attempt: 2 },
+    { event: 'zap-receipt', relays: 1, accepted: 0, attempt: 3 },
+    { event: 'zap-receipt', relays: 1, accepted: 0, attempt: 4 },
+    { event: 'zap-receipt-abandoned', relays: 1, reason: 'no relay took it' },
+  ]);
+  assert.equal(tracker.waiting.length, 0);
 });
 
 test('a payer never chooses where the receipt goes', async () => {
@@ -634,6 +664,7 @@ test('the tracker asks phoenixd about one invoice at a time', async () => {
     },
     secretKey: RECEIPT_KEY,
     relays: ['wss://one.example'],
+    proxy: { host: '127.0.0.1', port: 9 },
     clock: () => state.now,
   });
   for (const byte of ['01', '02', '03', '04']) {

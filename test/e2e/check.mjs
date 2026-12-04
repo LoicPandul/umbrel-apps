@@ -152,16 +152,21 @@ const networksOf = (details) => details.NetworkSettings.Networks;
 const privateNetwork = project + '_phoenixd';
 const tunnelNetwork = project + '_tunnel';
 const sharedNetwork = project + '_default';
+const torNetwork = project + '_tor';
+const torOutNetwork = project + '_tor-out';
 assert.deepEqual(Object.keys(networksOf(phoenixdInspect)), [privateNetwork]);
 assert.deepEqual(Object.keys(networksOf(tunnelInspect)), [tunnelNetwork]);
-assert.deepEqual(Object.keys(networksOf(inspect)).sort(), [sharedNetwork, privateNetwork, tunnelNetwork].sort());
+assert.deepEqual(
+  Object.keys(networksOf(inspect)).sort(),
+  [sharedNetwork, privateNetwork, tunnelNetwork, torNetwork].sort(),
+);
 const environment = Object.fromEntries(
   inspect.Config.Env.map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]),
 );
 const phoenixdAddress = networksOf(phoenixdInspect)[privateNetwork].IPAddress;
 assert.equal(environment.PHOENIXD_URL, 'http://' + phoenixdAddress + ':9740');
 const connect =
-  'const socket = require("node:net").connect({ host: process.argv[1], port: 9740, timeout: 4000 });' +
+  'const socket = require("node:net").connect({ host: process.argv[1], port: Number(process.argv[2] ?? 9740), timeout: 4000 });' +
   'const end = (word) => { console.log(word); socket.destroy(); };' +
   'socket.on("connect", () => end("open"));' +
   'socket.on("timeout", () => end("closed"));' +
@@ -204,18 +209,35 @@ assert.match(from(sharedNetwork, statusBase + callback.pathname + query), /^404 
 assert.equal(invoicesOfThisRun().length, 1, 'an invoice was created from the shared network');
 step('the status listener shows the same pay request and creates no invoice');
 
-// 10. Every container runs without capabilities; the two that face a network
+// The way out of the zap receipts: the proxy is on its two networks only,
+// and its port is on a network that leads nowhere else. The LNURL server
+// reaches it; a container on the network shared with other apps does not.
+const torInspect = inspected(container('tor'));
+assert.deepEqual(Object.keys(networksOf(torInspect)).sort(), [torNetwork, torOutNetwork].sort());
+assert.equal(JSON.parse(docker('network', 'inspect', torNetwork))[0].Internal, true);
+const proxyAddress = networksOf(torInspect)[torNetwork].IPAddress;
+assert.equal(environment.NOSTR_PROXY, 'socks5h://' + proxyAddress + ':9050');
+assert.equal(docker('exec', lnurl, 'node', '-e', connect, proxyAddress, '9050').trim(), 'open');
+for (const address of [proxyAddress, networksOf(torInspect)[torOutNetwork].IPAddress]) {
+  const fromShared = docker(
+    'run', '--rm', '--network', sharedNetwork, '--entrypoint', 'node', inspect.Config.Image, '-e', connect, address, '9050',
+  ).trim();
+  assert.equal(fromShared, 'closed', 'the proxy answers on the shared network at ' + address);
+}
+step('the proxy of the zap receipts is on its own two networks: open to the LNURL server, closed to the shared network');
+
+// 10. Every container runs without capabilities; the ones that face a network
 // other than phoenixd's run as 1000:1000 on a read-only file system.
-for (const [name, details] of [['phoenixd', phoenixdInspect], ['lnurl', inspect], ['tunnel', tunnelInspect]]) {
+for (const [name, details] of [['phoenixd', phoenixdInspect], ['lnurl', inspect], ['tunnel', tunnelInspect], ['tor', torInspect]]) {
   assert.deepEqual(details.HostConfig.CapDrop, ['ALL'], name);
   assert.deepEqual(details.HostConfig.SecurityOpt, ['no-new-privileges:true'], name);
   assert.equal(details.HostConfig.Privileged, false, name);
 }
-for (const [name, details] of [['lnurl', inspect], ['tunnel', tunnelInspect]]) {
+for (const [name, details] of [['lnurl', inspect], ['tunnel', tunnelInspect], ['tor', torInspect]]) {
   assert.equal(details.Config.User, '1000:1000', name);
   assert.equal(details.HostConfig.ReadonlyRootfs, true, name);
 }
-step('no container has capabilities; LNURL server and tunnel run as 1000:1000, read-only');
+step('no container has capabilities; LNURL server, tunnel and proxy run as 1000:1000, read-only');
 
 // 11. The connector the app ships takes the app's command line: started with
 // no network and no token, it stops on the missing token, not on an option.
@@ -232,6 +254,22 @@ assert.notEqual(connector.status, 0);
 assert.match(said, /Failed to read token file: open \/tunnel\/token: no such file or directory/);
 assert.doesNotMatch(said, /flag provided but not defined|Incorrect Usage/);
 step('the connector image accepts the app command line and waits for its token');
+
+// The Tor the app ships takes the app's command line: asked to check it, with
+// no network, as the user and with the restrictions of the app.
+const tor = spawnSync(
+  'docker',
+  [
+    'run', '--rm', '--network', 'none', '--user', app.tor.user, '--read-only', '--cap-drop', 'ALL',
+    '--security-opt', 'no-new-privileges:true', '--env', 'HOME=' + app.tor.environment.HOME,
+    '--tmpfs', '/data:uid=1000,gid=1000,mode=700', app.tor.image, '--verify-config', ...app.tor.command,
+  ],
+  { encoding: 'utf8' },
+);
+assert.equal(tor.status, 0, tor.stdout + tor.stderr);
+assert.match(tor.stdout, /Configuration was valid/);
+assert.doesNotMatch(tor.stdout + tor.stderr, /\[warn\]|\[err\]/);
+step('the Tor image accepts the app command line: ' + /Tor (version )?[0-9.]+/.exec(tor.stdout)?.[0]);
 
 // 12. The start-up probe reports phoenixd on the expected chain. It retries
 // every 15 seconds, so the line may come after the checks above.
@@ -336,14 +374,18 @@ const relayLogs = docker('logs', container('relay'));
 const decoyLogs = docker('logs', container('decoy'));
 assert.match(relayLogs, /"listening":8443/);
 assert.match(decoyLogs, /"listening":8443/);
-assert.doesNotMatch(relayLogs, /"event"/);
+assert.doesNotMatch(relayLogs, /"connection"|"event"/);
 assert.doesNotMatch(decoyLogs, /"connection"|"event"/);
+// The proxy was asked nothing either.
+const proxyLogs = docker('logs', container('tor'));
+assert.match(proxyLogs, /"listening":9050/);
+assert.doesNotMatch(proxyLogs, /"socks"/);
 const zapLogs = docker('logs', lnurl);
 assert.doesNotMatch(zapLogs, /zap-receipt/);
 assert.match(zapLogs, /"route":"callback","method":"GET","amountSat":21,"comment":true,"zap":true,"status":200/);
 for (const value of [zap.pubkey, zap.id, zap.sig, ZAP_MESSAGE, zapAnswer.body.pr, password]) {
   assert.ok(!zapLogs.includes(value), 'the logs contain a value they should not');
 }
-step('unpaid zap: no receipt sent, no relay contacted, nothing of the zap request in the logs');
+step('unpaid zap: no receipt sent, no relay contacted, the proxy asked nothing, nothing of the zap request in the logs');
 
 console.log('All end-to-end checks passed.');

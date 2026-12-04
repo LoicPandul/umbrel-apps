@@ -82,15 +82,69 @@ services:
       # go to these relays and to no other, whatever a zap request names.
       NOSTR_KEY_FILE: /nostr/key
       NOSTR_RELAYS: wss://relay.damus.io wss://nos.lol wss://relay.primal.net
+      # They leave through Tor and through nothing else, so that a relay
+      # never sees the address of the device. The proxy is given the name of
+      # the relay and resolves it at the far end. Without Tor, no receipt.
+      NOSTR_PROXY: socks5h://10.47.83.26:9050
     networks:
       default:
       phoenixd:
         ipv4_address: 10.47.83.3
       tunnel:
         ipv4_address: 10.47.83.11
+      tor:
+        ipv4_address: 10.47.83.27
     volumes:
       - ${APP_DATA_DIR}/lnurl-server.mjs:/app/lnurl-server.mjs:ro
       - ${APP_DATA_DIR}/data/nostr:/nostr
+
+  # The way out of the zap receipts, and of nothing else: a Tor client that
+  # the LNURL server alone can ask for a connection. It is the image umbrelOS
+  # itself runs, so no other publisher is trusted. The Tor that umbrelOS
+  # shares between all apps is left alone: any app can drive it through its
+  # control port, and this one has none.
+  tor:
+    image: ghcr.io/getumbrel/tor:0.4.9.11@sha256:e382b8629c0dfef6ceb396b062622d4e4e955b19d6f16b883fd2c0723ad5671a
+    user: "1000:1000"
+    restart: on-failure
+    read_only: true
+    mem_limit: 256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # The image starts tor and holds no torrc file: these are all its options.
+    command:
+      - --DataDirectory
+      - /data
+      # A SOCKS port on the network shared with the LNURL server, open to
+      # its address alone, and no control port.
+      - --SocksPort
+      - 10.47.83.26:9050
+      - --SocksPolicy
+      - accept 10.47.83.27,reject *
+      - --ControlPort
+      - "0"
+      # A request that carries an address instead of a name means that the
+      # name was resolved outside Tor: refused.
+      - --SafeSocks
+      - "1"
+      - --ClientOnly
+      - "1"
+      - --AvoidDiskWrites
+      - "1"
+      - --Log
+      - notice stdout
+    environment:
+      HOME: /tmp
+    networks:
+      tor:
+        ipv4_address: 10.47.83.26
+      tor-out:
+        ipv4_address: 10.47.83.34
+    volumes:
+      # What Tor remembers between two starts, its entry guards first.
+      - ${APP_DATA_DIR}/data/tor:/data
 
   # The way in from the Internet: an outbound connection, no port opened on
   # the device or on the router.
@@ -134,3 +188,15 @@ networks:
     ipam:
       config:
         - subnet: 10.47.83.8/29
+  # Between the LNURL server and Tor, and closed to everything else: it leads
+  # nowhere but to the SOCKS port.
+  tor:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.47.83.24/29
+  # From Tor to the Internet. Tor is the only container on it.
+  tor-out:
+    ipam:
+      config:
+        - subnet: 10.47.83.32/29

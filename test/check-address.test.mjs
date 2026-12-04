@@ -103,7 +103,13 @@ test('a lookup whose metadata differs from the server one fails on the invoice',
 // --- Nostr zaps ----------------------------------------------------------------
 
 const RECEIPT_PUBKEY = publicKeyOf(RECEIPT_KEY);
-const zaps = new ZapTracker({ phoenixd, secretKey: RECEIPT_KEY, relays: ['wss://relay.example'] });
+// No invoice is paid here: no receipt leaves, and nothing listens at the proxy.
+const zaps = new ZapTracker({
+  phoenixd,
+  secretKey: RECEIPT_KEY,
+  relays: ['wss://relay.example'],
+  proxy: { host: '127.0.0.1', port: 9 },
+});
 // Many checks come from one address here: more room than one payer gets.
 const zapConfig = loadConfig({
   LNURL_IDENTIFIER: 'sats@pandul.fr',

@@ -230,10 +230,17 @@ docker('stop', torId);
 const lateZap = zapRequest({ amountMsat: PAID_MSAT, content: ZAP_MESSAGE + ' late', relays: ['wss://relay.zaps.test:8443'] });
 const late = await getJson(callback.pathname + query(lateZap, PAID_MSAT));
 assert.equal(late.status, 200, 'an invoice waits for the proxy');
-await waitFor('the receipt that cannot leave', async () => {
-  const text = lnurlLogs();
-  return { done: /"event":"zap-receipt","relays":1,"accepted":0\}/.test(text), reason: 'no failed try yet' };
-});
+// The try fails within seconds, or only when the server gives up, a minute
+// after it started: for as long as the kernel remembers where the proxy was,
+// a connection to its address waits instead of being turned away.
+await waitFor(
+  'the receipt that cannot leave',
+  async () => {
+    const text = lnurlLogs();
+    return { done: /"event":"zap-receipt","relays":1,"accepted":0\}/.test(text), reason: 'no failed try yet' };
+  },
+  90_000,
+);
 assert.match(lnurlLogs(), /"event":"zap-relay-failed","relay":"relay\.zaps\.test:8443","reason":"(proxy unreachable|timeout, waiting for the proxy)"/);
 await sleep(5000);
 assert.deepEqual(sources(), [proxyFarSide], 'the relay was connected to while the proxy was stopped');

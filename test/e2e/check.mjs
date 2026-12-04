@@ -200,14 +200,15 @@ assert.equal(from(sharedNetwork, 'http://' + tunnelSide + ':' + invoicePort + ca
 assert.equal(from(tunnelNetwork, 'http://' + tunnelSide + ':' + invoicePort + callback.pathname + query), 'closed');
 step('the invoice listener answers the tunnel only: closed to the shared network and to its own');
 
-// 9. What the app shows on the device: the pay request, and no invoice.
-const statusBase = 'http://' + sharedSide + ':' + environment.STATUS_PORT;
-const shown = from(sharedNetwork, statusBase + '/.well-known/lnurlp/sats');
-assert.equal(shown.slice(0, 4), '200 ');
-assert.deepEqual(JSON.parse(shown.slice(4)), lookup);
-assert.match(from(sharedNetwork, statusBase + callback.pathname + query), /^404 /);
+// 9. The LNURL server has no second listener any more: what the app shows on
+// the device is the page of another container (checks 19 to 25). Nothing of
+// the server answers on the network shared with other apps.
+assert.equal(environment.STATUS_PORT, undefined);
+for (const port of ['8081', '8082', invoicePort]) {
+  assert.equal(from(sharedNetwork, 'http://' + sharedSide + ':' + port + '/.well-known/lnurlp/sats'), 'closed', port);
+}
 assert.equal(invoicesOfThisRun().length, 1, 'an invoice was created from the shared network');
-step('the status listener shows the same pay request and creates no invoice');
+step('the LNURL server answers nothing on the network shared with other apps');
 
 // The way out of the zap receipts: the proxy is on its two networks only,
 // and its port is on a network that leads nowhere else. The LNURL server
@@ -226,18 +227,30 @@ for (const address of [proxyAddress, networksOf(torInspect)[torOutNetwork].IPAdd
 }
 step('the proxy of the zap receipts is on its own two networks: open to the LNURL server, closed to the shared network');
 
-// 10. Every container runs without capabilities; the ones that face a network
-// other than phoenixd's run as 1000:1000 on a read-only file system.
-for (const [name, details] of [['phoenixd', phoenixdInspect], ['lnurl', inspect], ['tunnel', tunnelInspect], ['tor', torInspect]]) {
+// 10. Every container runs without capabilities; all but phoenixd run as
+// 1000:1000 on a read-only file system.
+const sweep = container('sweep');
+const dashboard = container('dashboard');
+const sweepInspect = inspected(sweep);
+const dashboardInspect = inspected(dashboard);
+const all = [
+  ['phoenixd', phoenixdInspect],
+  ['lnurl', inspect],
+  ['tunnel', tunnelInspect],
+  ['tor', torInspect],
+  ['sweep', sweepInspect],
+  ['dashboard', dashboardInspect],
+];
+for (const [name, details] of all) {
   assert.deepEqual(details.HostConfig.CapDrop, ['ALL'], name);
   assert.deepEqual(details.HostConfig.SecurityOpt, ['no-new-privileges:true'], name);
   assert.equal(details.HostConfig.Privileged, false, name);
 }
-for (const [name, details] of [['lnurl', inspect], ['tunnel', tunnelInspect], ['tor', torInspect]]) {
+for (const [name, details] of all.slice(1)) {
   assert.equal(details.Config.User, '1000:1000', name);
   assert.equal(details.HostConfig.ReadonlyRootfs, true, name);
 }
-step('no container has capabilities; LNURL server, tunnel and proxy run as 1000:1000, read-only');
+step('no container has capabilities; all but phoenixd run as 1000:1000, read-only');
 
 // 11. The connector the app ships takes the app's command line: started with
 // no network and no token, it stops on the missing token, not on an option.
@@ -387,5 +400,201 @@ for (const value of [zap.pubkey, zap.id, zap.sig, ZAP_MESSAGE, zapAnswer.body.pr
   assert.ok(!zapLogs.includes(value), 'the logs contain a value they should not');
 }
 step('unpaid zap: no receipt sent, no relay contacted, the proxy asked nothing, nothing of the zap request in the logs');
+
+// --- The automatic transfer and the page of the app, on a real phoenixd ------
+// phoenixd has no funds here: what is checked is who holds what, who reaches
+// whom, and that the calls of the transfer are the ones phoenixd knows. A
+// balance that leaves is the third part of the run (check-transfer.mjs).
+
+const { dirname, join } = await import('node:path');
+const appData = dirname(appCompose);
+const image = inspect.Config.Image;
+const envOf = (details) =>
+  Object.fromEntries(details.Config.Env.map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]));
+const sweepEnvironment = envOf(sweepInspect);
+const dashboardEnvironment = envOf(dashboardInspect);
+const mountsOf = (details) => details.Mounts.map((mount) => mount.Destination + (mount.RW ? ' rw' : ' ro')).sort();
+const execIn = (id, ...command) => docker('exec', id, ...command).trim();
+const sweepStatus = () => JSON.parse(execIn(dashboard, 'cat', '/status/sweep.json'));
+const waitForStatus = (label, wanted) =>
+  waitFor(label, async () => {
+    const status = sweepStatus();
+    return { done: wanted(status), value: status, reason: status.state };
+  });
+
+// A request made from the device itself ('host'), or from a container put on
+// a network of Docker, with the headers and the body given.
+const { fromDevice, fromNetwork } = await import('./device.mjs');
+const request = (network, url, options) =>
+  network === 'host' ? fromDevice(url, options) : fromNetwork(image, network, url, options);
+
+// 19. phoenixd started on the empty file the app ships, and wrote its
+// full-access password in it. The transfer mounts that one file and nothing
+// else of phoenixd: the seed is out of its reach, and out of the page's.
+assert.deepEqual(mountsOf(sweepInspect), [
+  '/app/sweep.mjs ro',
+  '/offer ro',
+  '/phoenixd/phoenix.conf ro',
+  '/settings ro',
+  '/status rw',
+]);
+assert.deepEqual(mountsOf(dashboardInspect), ['/app/dashboard.mjs ro', '/settings rw', '/status ro']);
+const phoenixdFiles = execIn(phoenixd, 'ls', '-A', '/phoenix/.phoenix').split('\n');
+assert.ok(phoenixdFiles.includes('seed.dat') && phoenixdFiles.includes('phoenix.conf'), phoenixdFiles.join(' '));
+assert.equal(execIn(sweep, 'ls', '-A', '/phoenixd'), 'phoenix.conf');
+for (const [name, id] of [['sweep', sweep], ['dashboard', dashboard], ['lnurl', lnurl]]) {
+  assert.equal(execIn(id, 'sh', '-c', 'find / -path /proc -prune -o -name "seed.dat" -print 2> /dev/null | wc -l'), '0', name + ' sees a seed');
+}
+for (const [name, id] of [['dashboard', dashboard], ['lnurl', lnurl]]) {
+  assert.equal(execIn(id, 'sh', '-c', 'find / -path /proc -prune -o -name "phoenix.conf" -print 2> /dev/null | wc -l'), '0', name + ' sees the password file');
+  assert.equal(execIn(id, 'sh', '-c', 'ls /offer 2> /dev/null | wc -l'), '0', name + ' sees the offer directory');
+}
+assert.equal(sweepEnvironment.PHOENIXD_PASSWORD, undefined);
+assert.equal(dashboardEnvironment.PHOENIXD_PASSWORD, password);
+step('the transfer mounts phoenix.conf alone; neither it, the page nor the LNURL server can see the seed');
+
+// 20. The transfer listens to the payment events of the real phoenixd, with
+// that password, and waits: no offer file yet.
+const sweepLogs = () => docker('logs', sweep);
+await waitFor('the payment events', async () => ({
+  done: /"event":"listening"/.test(sweepLogs()),
+  reason: 'the transfer is not listening yet',
+}));
+const waiting = await waitForStatus('the first report', (status) => status.state === 'no-offer');
+assert.deepEqual(waiting.offer, { present: false, valid: false, hint: null });
+assert.equal(waiting.thresholdSat, 1000);
+// The one socket that listens in its container is the name resolver Docker
+// puts in every container, on an address of the loopback.
+assert.equal(execIn(sweep, 'sh', '-c', 'netstat -ltn | grep LISTEN | grep -v " 127\\.0\\.0\\.11:" | wc -l'), '0');
+assert.match(execIn(dashboard, 'sh', '-c', 'netstat -ltn | grep LISTEN | grep -v " 127\\.0\\.0\\.11:"'), /^tcp\s+\d+\s+\d+\s+10\.47\.83\.18:8082\s/);
+assert.deepEqual(Object.keys(networksOf(sweepInspect)), [privateNetwork]);
+assert.equal(docker('port', sweep).trim(), '');
+step('the transfer follows the payment events of phoenixd, listens on no port and reports: no offer, threshold 1000');
+
+// 21. An offer is put in place, the way the owner does: a file in the app
+// data. phoenixd's own offer is used: a real one, on testnet. phoenixd reads
+// it as an offer; a string that only looks like one is turned down.
+const offer = execIn(phoenixd, '/phoenix/phoenix-cli', 'getoffer');
+assert.match(offer, /^lno1[a-z0-9]{40,}$/);
+const putOffer = (text) =>
+  docker(
+    'run', '--rm', '--user', '1000:1000', '--volume', join(appData, 'data', 'sweep') + ':/offer', '--entrypoint', 'sh', image,
+    '-c', 'umask 077 && printf "%s\\n" "$1" > /offer/offer', 'sh', text,
+  );
+putOffer(offer);
+const hint = offer.slice(0, 10) + '...' + offer.slice(-6);
+const ready = await waitForStatus('the offer to be read', (status) => status.offer.valid === true);
+assert.deepEqual(ready.offer, { present: true, valid: true, hint });
+assert.equal(ready.state, 'below-threshold');
+assert.equal(ready.lastTransfer, null);
+putOffer('lno1' + 'q'.repeat(120));
+const turnedDown = await waitForStatus('the false offer to be refused', (status) => status.state === 'invalid-offer');
+assert.deepEqual(turnedDown.offer, { present: true, valid: false, hint: 'lno1qqqqqq...qqqqqq' });
+putOffer(offer);
+await waitForStatus('the offer to be read again', (status) => status.offer.valid === true);
+step('an offer file is read within seconds: phoenixd accepts its own offer and refuses a false one; nothing to send');
+
+// 22. Spending is closed to the limited-access password, the one the page
+// and the LNURL server hold, and open to the one of the transfer. Nothing is
+// sent: the node has no funds. The password is read inside the container and
+// never printed.
+const pay =
+  'const fs = require("node:fs");' +
+  'const password = process.env.PHOENIXD_PASSWORD ?? /^http-password=(\\S+)$/m.exec(fs.readFileSync(process.env.PHOENIXD_CONF_FILE, "utf8"))[1];' +
+  'fetch(process.env.PHOENIXD_URL + "/payoffer", { method: "POST", headers: { authorization: "Basic " + Buffer.from(":" + password).toString("base64"),' +
+  ' "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ offer: process.argv[1], sendAll: "true" }) })' +
+  '.then((answer) => console.log(answer.status));';
+assert.equal(execIn(dashboard, 'node', '-e', pay, offer), '401');
+assert.equal(execIn(lnurl, 'node', '-e', pay, offer), '401');
+const withFullAccess = execIn(sweep, 'node', '-e', pay, offer);
+assert.notEqual(withFullAccess, '401');
+assert.notEqual(withFullAccess, '404');
+step('phoenixd refuses a payment to the page and to the LNURL server (401), not to the transfer (' + withFullAccess + ', no funds)');
+
+// 23. The page answers the device, and the device alone. From the device its
+// address is reached from the first address of its network, which is where
+// the gateway of umbrelOS connects from. Another app, a container of this
+// app, or a container put on the page's own network gets nothing.
+const pageNetwork = project + '_dashboard';
+assert.deepEqual(Object.keys(networksOf(dashboardInspect)).sort(), [pageNetwork, privateNetwork].sort());
+const pageAddress = networksOf(dashboardInspect)[pageNetwork].IPAddress;
+assert.equal(pageAddress, dashboardEnvironment.BIND_ADDRESS);
+assert.equal(dashboardEnvironment.ALLOWED_PEER, networksOf(dashboardInspect)[pageNetwork].Gateway);
+const pageUrl = 'http://' + pageAddress + ':' + dashboardEnvironment.PORT;
+const page = request('host', pageUrl + '/');
+assert.equal(page.status, 200, JSON.stringify(page).slice(0, 300));
+assert.match(page.text, /<h1 translate="no">sats@pandul\.fr<\/h1>/);
+assert.match(page.text, /<span class="amount">0 sat<\/span> <span class="unit">spendable<\/span>/);
+assert.match(page.text, /None yet/);
+assert.match(page.text, /phoenixd [0-9.]+[^<]* on testnet3/);
+assert.match(page.text, /No donations yet\./);
+assert.ok(page.text.includes('<code>' + hint + '</code>'));
+assert.ok(!page.text.includes(offer));
+assert.doesNotMatch(page.text, /<script|The node did not answer|The node runs on/);
+assert.match(page.csp, /^default-src 'none'; style-src 'self'/);
+assert.equal(request('host', pageUrl + '/style.css').status, 200);
+const insideAddress = networksOf(dashboardInspect)[privateNetwork].IPAddress;
+for (const [network, url] of [
+  [sharedNetwork, pageUrl],
+  [tunnelNetwork, pageUrl],
+  [privateNetwork, pageUrl],
+  [privateNetwork, 'http://' + insideAddress + ':' + dashboardEnvironment.PORT],
+  [pageNetwork, pageUrl],
+]) {
+  assert.equal(request(network, url + '/').status, 'closed', network + ' ' + url);
+}
+assert.match(docker('logs', dashboard), /"event":"peer-refused","peer":"10\.47\.83\.(19|2[0-2])"/);
+assert.equal(docker('port', dashboard).trim(), '');
+// And the tunnel carries nothing of it to the Internet.
+for (const path of ['/', '/style.css', '/threshold']) assert.equal((await getJson(path)).status, 404, path);
+step('the page answers the device (balance, channel, chain, offer hint) and is closed to every other network and to the tunnel');
+
+// 24. The threshold is set from the page, by its own form alone, and the
+// transfer takes it within seconds.
+const token = /name="token" value="([0-9a-f]{64})"/.exec(page.text)[1];
+const form = (fields, headers = {}) =>
+  request('host', pageUrl + '/threshold', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', origin: pageUrl, ...headers },
+    body: new URLSearchParams(fields).toString(),
+  });
+assert.equal(form({ token, thresholdSat: '2500' }, { origin: 'http://evil.example' }).status, 403);
+assert.equal(form({ token, thresholdSat: '2500' }, { origin: 'http://' + pageAddress + ':8080' }).status, 403);
+assert.equal(form({ token: 'f'.repeat(64), thresholdSat: '2500' }).status, 403);
+assert.equal(form({ token, thresholdSat: '50' }).status, 422);
+assert.equal(form({ token, thresholdSat: '5000001' }).status, 422);
+// None of these left a file: the directory holds what the app ships, no more.
+assert.equal(execIn(dashboard, 'ls', '-A', '/settings'), '.gitkeep');
+const saved = form({ token, thresholdSat: '2500' });
+assert.equal(saved.status, 303);
+assert.equal(saved.location, '/?saved=1#transfer');
+assert.equal(execIn(dashboard, 'cat', '/settings/sweep.json'), '{"thresholdSat":2500}');
+const taken = await waitForStatus('the new threshold', (status) => status.thresholdSat === 2500);
+assert.equal(taken.state, 'below-threshold');
+assert.match(request('host', pageUrl + '/?saved=1').text, /Threshold saved\./);
+// The page cannot write where the transfer reads its destination or reports.
+assert.notEqual(spawnSync('docker', ['exec', dashboard, 'sh', '-c', 'echo x > /status/sweep.json']).status, 0);
+assert.notEqual(spawnSync('docker', ['exec', sweep, 'sh', '-c', 'echo x > /offer/offer']).status, 0);
+assert.notEqual(spawnSync('docker', ['exec', sweep, 'sh', '-c', 'echo x > /settings/sweep.json']).status, 0);
+step('threshold: forged, unsigned and out-of-bounds requests refused; 2500 saved from the page and taken by the transfer');
+
+// 25. The logs of the two new containers hold no password and no offer.
+const newLogs = sweepLogs() + docker('logs', dashboard);
+assert.ok(!newLogs.includes(offer) && !newLogs.includes(offer.slice(20, 60)));
+assert.ok(newLogs.includes(hint));
+assert.ok(!newLogs.includes(password));
+assert.ok(!newLogs.includes(token));
+const leaked = spawnSync(
+  'docker',
+  [
+    'exec', '--interactive', sweep, 'node', '-e',
+    'const fs = require("node:fs");' +
+      'const password = /^http-password=(\\S+)$/m.exec(fs.readFileSync(process.env.PHOENIXD_CONF_FILE, "utf8"))[1];' +
+      'console.log(password.length >= 32 && fs.readFileSync(0, "utf8").includes(password));',
+  ],
+  { input: newLogs + docker('logs', lnurl) + docker('logs', phoenixd), encoding: 'utf8' },
+);
+assert.equal(leaked.stdout.trim(), 'false', leaked.stderr);
+step('logs of the transfer and of the page: ' + newLogs.trim().split('\n').length + ' lines, no password, no offer beyond its two ends');
 
 console.log('All end-to-end checks passed.');

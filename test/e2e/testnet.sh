@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# End-to-end run on testnet, outside umbrelOS, with no real money, in two
+# End-to-end run on testnet, outside umbrelOS, with no real money, in three
 # parts.
 #
 # 1. Installs the app the way umbrelOS does (copy, template pass, hook,
 #    compose up), asks the LNURL server for an invoice and for the invoice of
 #    a Nostr zap, and has phoenixd decode them. A local stand-in takes the
-#    place of the tunnel; no account is needed.
+#    place of the tunnel; no account is needed. The automatic transfer and
+#    the page of the app run against that phoenixd, which has no funds.
 # 2. Updates an installation that has no directory for the Nostr key nor for
 #    Tor, then runs the app with a stand-in for phoenixd that marks an invoice
 #    as paid, and with no way to the Internet for the LNURL server: the zap
 #    receipt must reach the local relay, signed, through the proxy alone, and
 #    must not leave at all while the proxy is stopped.
+# 3. Updates an installation that has no directory for the transfer, then
+#    runs the app with a stand-in for phoenixd that holds a balance: the
+#    transfer must send it once, wait after a failure, and send nothing twice
+#    when it is killed in the middle.
 #
 # Tor itself is not started: a local SOCKS proxy takes its place. The run with
 # the real Tor is test/e2e/tor.sh.
 #
 # Usage: test/e2e/testnet.sh [work-directory]
-# Needs docker compose, envsubst, openssl and node. Removes its containers,
-# networks and volume on exit; the work directory is left in place.
+# Needs docker compose, envsubst, openssl and node. Removes its containers
+# and networks on exit, and empties the data directories of phoenixd; the
+# rest of the work directory, which must be new, is left in place.
 
 set -euo pipefail
 
@@ -53,13 +59,18 @@ prepare_app() {
   done
   "${APP_DATA_DIR}/hooks/pre-start" || true
   # On a device Docker runs as root, and the user 1000 of a container is the
-  # user 1000 of the host, to whom the hook gives the key directory. Rootless
-  # Docker maps the users of a container to other ones: there, the same step
-  # is done from inside a container.
+  # user 1000 of the host, to whom the hook gives the directories and who
+  # owns the one of phoenixd. Rootless Docker maps the users of a container
+  # to other ones: there, the same step is done from inside a container.
   if docker info --format '{{.SecurityOptions}}' | grep --quiet rootless; then
-    docker run --rm --volume "${APP_DATA_DIR}/data/nostr:/nostr" --entrypoint chown "${NODE_IMAGE}" 1000:1000 /nostr
+    docker run --rm --volume "${APP_DATA_DIR}/data:/data" --entrypoint chown "${NODE_IMAGE}" \
+      -R 1000:1000 /data/nostr /data/sweep /data/settings /data/status /data/phoenixd
   fi
+  PHOENIXD_DATA+=("${APP_DATA_DIR}/data/phoenixd")
 }
+
+# The data directories of phoenixd that the run filled: each holds a test seed.
+PHOENIXD_DATA=()
 
 LAYERS=()
 compose() {
@@ -69,7 +80,14 @@ compose() {
 }
 
 cleanup() {
+  local directory
   compose down --volumes --timeout 20 > /dev/null 2>&1 || true
+  # No seed outlives the run, not even one of testnet without funds.
+  for directory in "${PHOENIXD_DATA[@]}"; do
+    docker run --rm --volume "${directory}:/emptied" --entrypoint find "${NODE_IMAGE}" /emptied -mindepth 1 -delete \
+      > /dev/null 2>&1 || true
+  done
+  PHOENIXD_DATA=()
 }
 trap cleanup EXIT
 
@@ -99,3 +117,20 @@ prepare_app
 LAYERS=(docker-compose.testnet.yml docker-compose.paid-zap.yml)
 compose up --detach --quiet-pull
 node "${E2E_DIR}/check-paid-zap.mjs" "http://127.0.0.1:${E2E_PORT}" "${PROJECT}" "${APP_DATA_DIR}"
+cleanup
+
+# --- 3. An updated installation, and a balance that gets transferred ----------
+
+# What an update leaves: the data directory of the version before, which has
+# no directory for the offer, the threshold or the report of the transfer.
+mkdir -p "${WORK}/transfer/app-data" "${WORK}/transfer/not-copied-by-an-update"
+cp -a "${REPO}/${APP}" "${WORK}/transfer/app-data/"
+export APP_DATA_DIR="${WORK}/transfer/app-data/${APP}"
+for name in sweep settings status; do
+  mv "${APP_DATA_DIR}/data/${name}" "${WORK}/transfer/not-copied-by-an-update/"
+done
+prepare_app
+
+LAYERS=(docker-compose.testnet.yml docker-compose.transfer.yml)
+compose up --detach --quiet-pull
+node "${E2E_DIR}/check-transfer.mjs" "${PROJECT}" "${APP_DATA_DIR}"

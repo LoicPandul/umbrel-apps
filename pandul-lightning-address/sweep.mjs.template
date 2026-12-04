@@ -1,0 +1,752 @@
+// Automatic transfer: sends the whole balance of phoenixd to one BOLT12
+// offer as soon as it reaches a threshold.
+//
+// It is the only program of the app, besides phoenixd, that holds the
+// full-access password. It therefore listens on no port, talks to phoenixd
+// alone, and can pay one destination only: the offer read from a file that
+// the owner of the device puts there by hand. Nothing it reads from another
+// container can change that destination.
+//
+// One file, no dependency. Umbrel copies it to sweep.mjs through its template
+// pass, which substitutes shell-style variables: this source must never
+// contain a dollar sign followed by a letter, an underscore or an opening
+// brace. Strings are therefore built with "+" and not with template literals.
+
+import { constants } from 'node:fs';
+import { mkdir, open, rename, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// ---------------------------------------------------------------------------
+// What the transfer may be set to. The dashboard carries the same bounds; a
+// value outside them is ignored here whatever wrote it.
+// ---------------------------------------------------------------------------
+
+// A Lightning payment costs 4 sat plus 0.4 % (phoenixd, conf/Lsp.kt). At the
+// lower bound the fee takes 1.2 % of the transfer, and more below it.
+export const THRESHOLD_MIN_SAT = 500;
+export const THRESHOLD_MAX_SAT = 5_000_000;
+export const THRESHOLD_DEFAULT_SAT = 1000;
+
+// How long to wait after each failure in a row. The last one is repeated: a
+// phone that cannot receive is asked four times a day, not in a loop.
+const RETRY_DELAYS_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000];
+
+// phoenixd looks for the invoice of an offer for 30 seconds before it gives
+// up or pays. A transfer asked for just before a restart may still be in
+// that phase, where nothing shows it: wait it out before asking again.
+const STARTUP_GRACE_MS = 45_000;
+// phoenixd dates its payments with the clock of the same machine.
+const CLOCK_MARGIN_MS = 2000;
+
+const MAX_ANSWER_BYTES = 256 * 1024;
+const MAX_FILE_BYTES = 16 * 1024;
+const MAX_REASON_LENGTH = 200;
+
+// ---------------------------------------------------------------------------
+// The three files this program reads. None of them is trusted to be well
+// formed.
+// ---------------------------------------------------------------------------
+
+// The full-access password, as phoenixd writes it in phoenix.conf.
+export function readPassword(text) {
+  if (typeof text !== 'string') return null;
+  let password = null;
+  for (const line of text.split('\n')) {
+    const match = /^\s*http-password\s*=\s*(\S+)\s*$/.exec(line);
+    // phoenixd keeps the last value it reads.
+    if (match) password = match[1];
+  }
+  return password !== null && /^[\x21-\x7e]{16,256}$/.test(password) ? password : null;
+}
+
+const BECH32 = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l';
+const OFFER_PATTERN = new RegExp('^lno1[' + BECH32 + ']{40,4000}$');
+
+// A BOLT12 offer, as a wallet shows it: one bech32 string without checksum,
+// in one case, possibly cut in chunks joined by "+". Returns the offer in
+// lower case and a hint short enough for a log, or null.
+export function readOffer(text) {
+  if (typeof text !== 'string' || text.length > MAX_FILE_BYTES) return null;
+  const joined = text.trim().replace(/\+\s*/g, '');
+  if (joined !== joined.toLowerCase() && joined !== joined.toUpperCase()) return null;
+  const offer = joined.toLowerCase();
+  if (!OFFER_PATTERN.test(offer)) return null;
+  return { offer, hint: offer.slice(0, 10) + '...' + offer.slice(-6) };
+}
+
+// The threshold chosen on the dashboard: {"thresholdSat": 1000}.
+export function readThreshold(text) {
+  if (typeof text !== 'string' || text.length > MAX_FILE_BYTES) return null;
+  let value;
+  try {
+    value = JSON.parse(text)?.thresholdSat;
+  } catch {
+    return null;
+  }
+  if (!Number.isSafeInteger(value)) return null;
+  if (value < THRESHOLD_MIN_SAT || value > THRESHOLD_MAX_SAT) return null;
+  return value;
+}
+
+// Text that comes back from the network, cut down to what a log line and a
+// status file can carry. Should it quote an offer, the offer is not kept.
+export function plainText(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[^\x21-\x7e]+/g, ' ')
+    .replace(/lno1[0-9a-z]{16,}/gi, 'lno1...')
+    .trim()
+    .slice(0, MAX_REASON_LENGTH);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, from environment variables.
+// ---------------------------------------------------------------------------
+
+// For each value of phoenixd's --chain option, the name it reports.
+const PHOENIXD_CHAINS = { mainnet: 'mainnet', testnet: 'testnet3' };
+
+export class ConfigError extends Error {}
+
+function envText(env, name, fallback) {
+  const value = env[name]?.trim();
+  if (value) return value;
+  if (fallback !== undefined) return fallback;
+  throw new ConfigError(name + ' is required');
+}
+
+function envInteger(env, name, fallback, { min, max }) {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d{1,15}$/.test(raw)) throw new ConfigError(name + ' must be a whole number');
+  const value = Number(raw);
+  if (value < min || value > max) {
+    throw new ConfigError(name + ' must be between ' + min + ' and ' + max);
+  }
+  return value;
+}
+
+export function loadConfig(env = process.env) {
+  const chain = envText(env, 'PHOENIXD_CHAIN', 'mainnet');
+  if (!Object.hasOwn(PHOENIXD_CHAINS, chain)) {
+    throw new ConfigError('PHOENIXD_CHAIN must be mainnet or testnet');
+  }
+  let phoenixdUrl;
+  try {
+    phoenixdUrl = new URL(envText(env, 'PHOENIXD_URL'));
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError('PHOENIXD_URL is not a URL');
+  }
+  if (phoenixdUrl.protocol !== 'http:' || phoenixdUrl.username || phoenixdUrl.password) {
+    throw new ConfigError('PHOENIXD_URL must be a plain http URL without credentials');
+  }
+  return {
+    chain,
+    reportedChain: PHOENIXD_CHAINS[chain],
+    phoenixdUrl: phoenixdUrl.origin,
+    passwordFile: envText(env, 'PHOENIXD_CONF_FILE'),
+    offerFile: envText(env, 'SWEEP_OFFER_FILE'),
+    settingsFile: envText(env, 'SWEEP_SETTINGS_FILE'),
+    statusFile: envText(env, 'SWEEP_STATUS_FILE'),
+    defaultThresholdSat: envInteger(env, 'SWEEP_THRESHOLD_SAT', THRESHOLD_DEFAULT_SAT, {
+      min: THRESHOLD_MIN_SAT,
+      max: THRESHOLD_MAX_SAT,
+    }),
+    // The periodic check, for what the payment events did not announce and
+    // for a threshold or an offer that changed.
+    checkIntervalMs:
+      1000 * envInteger(env, 'SWEEP_CHECK_INTERVAL_SECONDS', 60, { min: 5, max: 86_400 }),
+    requestTimeoutMs: 10_000,
+    // A payment that has not settled after this long is left to phoenixd:
+    // the next check finds it pending and waits.
+    payTimeoutMs: 120_000,
+    startupGraceMs: STARTUP_GRACE_MS,
+    retryDelaysMs: RETRY_DELAYS_MS,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// phoenixd client, with the full-access password. It has one call that
+// spends, and that call takes no destination and no amount from its caller
+// other than the offer checked beforehand.
+// ---------------------------------------------------------------------------
+
+export class PhoenixdError extends Error {}
+
+async function readBounded(response, limit) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new PhoenixdError('phoenixd sent an oversized answer');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > limit) throw new PhoenixdError('phoenixd sent an oversized answer');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export class PhoenixdClient {
+  constructor({ baseUrl, password, timeoutMs, payTimeoutMs, fetchImpl = fetch }) {
+    this.baseUrl = baseUrl;
+    this.timeoutMs = timeoutMs;
+    this.payTimeoutMs = payTimeoutMs;
+    this.fetch = fetchImpl;
+    // phoenixd only checks the password of the Basic credentials.
+    this.authorization = 'Basic ' + Buffer.from('sweep:' + password).toString('base64');
+  }
+
+  async request(method, path, form, timeoutMs = this.timeoutMs) {
+    const headers = { authorization: this.authorization, accept: 'application/json' };
+    // A redirect is never followed: the password goes to phoenixd only.
+    const init = { method, headers, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) };
+    if (form) {
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      init.body = new URLSearchParams(form).toString();
+    }
+    // Never forward the cause of a failure: it may quote the request.
+    const failure = (error) =>
+      error instanceof PhoenixdError
+        ? error
+        : new PhoenixdError(
+            error?.name === 'TimeoutError' ? 'phoenixd did not answer in time' : 'phoenixd is unreachable',
+          );
+
+    let response;
+    try {
+      response = await this.fetch(this.baseUrl + path, init);
+    } catch (error) {
+      throw failure(error);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      const refusal = new PhoenixdError(
+        response.status === 401
+          ? 'phoenixd refused the password'
+          : 'phoenixd answered HTTP ' + response.status,
+      );
+      refusal.status = response.status;
+      throw refusal;
+    }
+    let text;
+    try {
+      text = await readBounded(response, MAX_ANSWER_BYTES);
+    } catch (error) {
+      throw failure(error);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new PhoenixdError('phoenixd sent an unreadable answer');
+    }
+  }
+
+  // What can be spent, in satoshis.
+  async getBalanceSat() {
+    const body = await this.request('GET', '/getbalance');
+    if (!Number.isSafeInteger(body?.balanceSat) || body.balanceSat < 0) {
+      throw new PhoenixdError('phoenixd sent no balance');
+    }
+    return body.balanceSat;
+  }
+
+  // The chain phoenixd runs on, and whether a channel is able to send.
+  async getNode() {
+    const body = await this.request('GET', '/getinfo');
+    if (typeof body?.chain !== 'string' || !Array.isArray(body.channels)) {
+      throw new PhoenixdError('phoenixd sent no node information');
+    }
+    return {
+      chain: body.chain,
+      canSend: body.channels.some((channel) => channel?.state === 'Normal'),
+    };
+  }
+
+  // What became of the Lightning payments created since `sinceMs`: whether
+  // one is still on its way, and the last one that went through. Asked with
+  // all=true, without which phoenixd lists the payments that succeeded only.
+  async paymentsSince(sinceMs) {
+    const query = new URLSearchParams({ all: 'true', from: String(sinceMs), limit: '100' });
+    const body = await this.request('GET', '/payments/outgoing?' + query);
+    if (!Array.isArray(body)) throw new PhoenixdError('phoenixd sent no payment list');
+    const outcome = { pending: false, paid: null };
+    for (const payment of body) {
+      if (payment?.subType !== 'lightning') continue;
+      if (payment.isPaid === true) {
+        const { sent, fees, completedAt } = payment;
+        if (!Number.isSafeInteger(sent) || !Number.isSafeInteger(fees) || !Number.isSafeInteger(completedAt)) {
+          continue;
+        }
+        if (outcome.paid !== null && outcome.paid.at >= completedAt) continue;
+        // `sent` counts the fee, in satoshis; `fees` is in millisatoshis.
+        const feeSat = Math.floor(fees / 1000);
+        outcome.paid = { at: completedAt, amountSat: Math.max(0, sent - feeSat), feeSat };
+      } else if (payment.completedAt == null) {
+        outcome.pending = true;
+      }
+    }
+    return outcome;
+  }
+
+  // Whether phoenixd reads the offer as one.
+  async acceptsOffer(offer) {
+    try {
+      await this.request('POST', '/decodeoffer', { offer });
+      return true;
+    } catch (error) {
+      if (error.status === 400) return false;
+      throw error;
+    }
+  }
+
+  // Pays the whole balance to the offer. phoenixd works out the amount
+  // itself, so that the amount and its fee never exceed the balance.
+  async sendAll(offer) {
+    const body = await this.request('POST', '/payoffer', { offer, sendAll: 'true' }, this.payTimeoutMs);
+    const sent =
+      Number.isSafeInteger(body?.recipientAmountSat) &&
+      Number.isSafeInteger(body?.routingFeeSat) &&
+      typeof body?.paymentPreimage === 'string';
+    if (sent) return { sent: true, amountSat: body.recipientAmountSat, feeSat: body.routingFeeSat };
+    return { sent: false, reason: plainText(body?.reason) || 'phoenixd reported no reason' };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The transfer itself.
+// ---------------------------------------------------------------------------
+
+// Reads a small regular file. Whatever else bears its name reads as absent
+// (a link, a directory, a pipe that would never answer) or as empty (a file
+// too large to be one of these three): the settings directory is written by
+// another container, and nothing put there may stop the transfer or fill its
+// memory. The file is opened in a way that cannot block.
+export async function readText(path) {
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile()) return null;
+    if (stats.size > MAX_FILE_BYTES) return '';
+    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return bytesRead > MAX_FILE_BYTES ? '' : buffer.toString('utf8', 0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
+
+// What survives a restart: when the last transfer left, how the last one
+// failed, and how long to wait before the next attempt. Read back from the
+// status file; anything that does not look right is dropped.
+function restoreMemory(text) {
+  const memory = {
+    failures: 0,
+    nextAttemptAt: 0,
+    // When a transfer was asked for and no answer has been read yet.
+    unansweredSince: null,
+    lastTransfer: null,
+    lastFailure: null,
+  };
+  let saved;
+  try {
+    saved = JSON.parse(text ?? '');
+  } catch {
+    return memory;
+  }
+  if (saved === null || typeof saved !== 'object') return memory;
+  if (Number.isSafeInteger(saved.failures) && saved.failures >= 0 && saved.failures < 1_000_000) {
+    memory.failures = saved.failures;
+  }
+  if (isTime(saved.nextAttemptAt)) memory.nextAttemptAt = saved.nextAttemptAt;
+  if (isTime(saved.unansweredSince)) memory.unansweredSince = saved.unansweredSince;
+  const transfer = saved.lastTransfer;
+  if (transfer && isTime(transfer.at) && isTime(transfer.amountSat) && isTime(transfer.feeSat)) {
+    memory.lastTransfer = { at: transfer.at, amountSat: transfer.amountSat, feeSat: transfer.feeSat };
+  }
+  const failure = saved.lastFailure;
+  if (failure && isTime(failure.at)) {
+    memory.lastFailure = { at: failure.at, reason: plainText(failure.reason) };
+  }
+  return memory;
+}
+
+export class Sweeper {
+  constructor({
+    config,
+    log = () => {},
+    clock = Date.now,
+    readFileText = readText,
+    writeStatus = writeFileAtomically,
+    createClient = (password) =>
+      new PhoenixdClient({
+        baseUrl: config.phoenixdUrl,
+        password,
+        timeoutMs: config.requestTimeoutMs,
+        payTimeoutMs: config.payTimeoutMs,
+      }),
+  }) {
+    this.config = config;
+    this.log = log;
+    this.clock = clock;
+    this.readFileText = readFileText;
+    this.writeStatus = writeStatus;
+    this.createClient = createClient;
+
+    this.startedAt = clock();
+    this.memory = null;
+    this.running = null;
+    this.again = false;
+    // The offer phoenixd has already read, to ask it once per offer.
+    this.checkedOffer = { text: null, valid: false };
+    this.lastReported = {};
+  }
+
+  // Runs one check. Calls made while a check runs are folded into a single
+  // check that follows it: no two checks, and so no two payments, overlap.
+  check() {
+    if (this.running) {
+      this.again = true;
+      return this.running;
+    }
+    this.running = (async () => {
+      let outcome;
+      do {
+        this.again = false;
+        outcome = await this.checkOnce();
+      } while (this.again);
+      return outcome;
+    })().finally(() => {
+      this.running = null;
+    });
+    return this.running;
+  }
+
+  // Says a thing once, not at every check.
+  report(topic, value, entry) {
+    if (this.lastReported[topic] === value) return;
+    this.lastReported[topic] = value;
+    this.log(entry);
+  }
+
+  async checkOnce() {
+    const { config } = this;
+    if (this.memory === null) {
+      this.memory = restoreMemory(await this.readFileText(config.statusFile));
+    }
+    const status = { state: 'waiting', offer: { present: false, valid: false, hint: null } };
+    try {
+      status.state = await this.decide(status);
+    } catch (error) {
+      status.state = 'phoenixd-unreachable';
+      status.detail = error instanceof PhoenixdError ? error.message : 'unexpected error';
+      if (!(error instanceof PhoenixdError)) this.log({ event: 'error', error: plainText(error?.message) });
+    }
+    this.report('state', status.state + '|' + (status.detail ?? ''), {
+      event: 'state',
+      state: status.state,
+      ...(status.detail ? { detail: status.detail } : {}),
+    });
+    await this.save(status);
+    return status.state;
+  }
+
+  // Works out what to do, does it, and names the state the transfer is in.
+  async decide(status) {
+    const { config, memory } = this;
+    const now = this.clock();
+
+    // A device without a battery-backed clock can start in the past, then
+    // jump to the right time, or the other way round. A wait read back from
+    // the status file never lasts longer than the longest delay.
+    const longestDelay = config.retryDelaysMs[config.retryDelaysMs.length - 1];
+    if (memory.nextAttemptAt > now + longestDelay) memory.nextAttemptAt = now + longestDelay;
+    if (memory.unansweredSince !== null && memory.unansweredSince > now) memory.unansweredSince = now;
+
+    const fromSettings = readThreshold(await this.readFileText(config.settingsFile));
+    const thresholdSat = fromSettings ?? config.defaultThresholdSat;
+    status.thresholdSat = thresholdSat;
+    this.report('threshold', thresholdSat, { event: 'threshold', thresholdSat });
+
+    const offerText = await this.readFileText(config.offerFile);
+    if (offerText === null || offerText.trim() === '') return 'no-offer';
+    status.offer.present = true;
+    const offer = readOffer(offerText);
+    if (offer === null) return 'invalid-offer';
+    status.offer.hint = offer.hint;
+
+    const password = readPassword(await this.readFileText(config.passwordFile));
+    if (password === null) return 'no-password';
+    const phoenixd = this.createClient(password);
+
+    const node = await phoenixd.getNode();
+    if (node.chain !== config.reportedChain) {
+      status.detail = 'phoenixd runs on ' + plainText(node.chain);
+      return 'wrong-chain';
+    }
+    if (this.checkedOffer.text !== offer.offer) {
+      this.checkedOffer = { text: offer.offer, valid: await phoenixd.acceptsOffer(offer.offer) };
+      this.log({ event: 'offer', hint: offer.hint, valid: this.checkedOffer.valid });
+    }
+    if (!this.checkedOffer.valid) return 'invalid-offer';
+    status.offer.valid = true;
+
+    // A transfer was asked for and its answer never came: this program was
+    // stopped, or phoenixd took too long. Find out what became of it before
+    // anything else is sent.
+    if (memory.unansweredSince !== null) {
+      if (now - memory.unansweredSince < config.startupGraceMs) return 'sending';
+      const since = await phoenixd.paymentsSince(memory.unansweredSince - CLOCK_MARGIN_MS);
+      if (since.pending) return 'payment-pending';
+      if (since.paid) {
+        memory.failures = 0;
+        memory.nextAttemptAt = 0;
+        memory.lastTransfer = since.paid;
+        this.log({ event: 'transfer-sent', amountSat: since.paid.amountSat, feeSat: since.paid.feeSat, late: true });
+      } else {
+        memory.lastFailure = { at: memory.unansweredSince, reason: 'phoenixd gave no answer' };
+        this.log({ event: 'transfer-failed', reason: 'phoenixd gave no answer', failuresInARow: memory.failures });
+      }
+      memory.unansweredSince = null;
+    }
+
+    const balanceSat = await phoenixd.getBalanceSat();
+    // The wait that follows a failure ends with a transfer that goes through,
+    // never here: a threshold raised then lowered again must not bring the
+    // next attempt forward.
+    if (balanceSat < thresholdSat) return 'below-threshold';
+    if (!node.canSend) return 'no-channel';
+    if (now - this.startedAt < config.startupGraceMs) return 'starting';
+    if (now < memory.nextAttemptAt) return 'retry-later';
+
+    // From here on a payment is asked for. Whatever happens, the next one
+    // waits: until the answer below says otherwise, assume it failed.
+    const delays = config.retryDelaysMs;
+    const delay = delays[Math.min(memory.failures, delays.length - 1)];
+    memory.failures += 1;
+    memory.nextAttemptAt = now + delay;
+    memory.unansweredSince = now;
+    await this.save({ ...status, state: 'sending' });
+
+    let result;
+    try {
+      result = await phoenixd.sendAll(offer.offer);
+    } catch (error) {
+      if (!(error instanceof PhoenixdError)) throw error;
+      if (error.status === undefined) {
+        // No answer says nothing about the payment: it may still go
+        // through. The next check asks phoenixd what became of it.
+        this.log({ event: 'transfer-unanswered', reason: error.message, balanceSat });
+        return 'sending';
+      }
+      // phoenixd turned the request down: nothing was sent.
+      result = { sent: false, reason: error.message };
+    }
+    memory.unansweredSince = null;
+    const at = this.clock();
+    if (result.sent) {
+      memory.failures = 0;
+      memory.nextAttemptAt = 0;
+      memory.lastTransfer = { at, amountSat: result.amountSat, feeSat: result.feeSat };
+      this.log({
+        event: 'transfer-sent',
+        amountSat: result.amountSat,
+        feeSat: result.feeSat,
+        balanceSat,
+        thresholdSat,
+      });
+      return 'sent';
+    }
+    memory.lastFailure = { at, reason: result.reason };
+    this.log({
+      event: 'transfer-failed',
+      reason: result.reason,
+      balanceSat,
+      failuresInARow: memory.failures,
+      retryInSeconds: Math.round(delay / 1000),
+    });
+    return 'failed';
+  }
+
+  // The status file is what the dashboard shows, and what this program
+  // reads back after a restart. Failing to write it stops nothing.
+  async save(status) {
+    const { memory } = this;
+    const body = {
+      version: 1,
+      updatedAt: this.clock(),
+      state: status.state,
+      detail: status.detail ?? null,
+      thresholdSat: status.thresholdSat ?? null,
+      offer: status.offer,
+      failures: memory.failures,
+      nextAttemptAt: memory.nextAttemptAt,
+      unansweredSince: memory.unansweredSince,
+      lastTransfer: memory.lastTransfer,
+      lastFailure: memory.lastFailure,
+    };
+    try {
+      await this.writeStatus(this.config.statusFile, JSON.stringify(body) + '\n');
+      this.report('status-file', 'written', { event: 'status-file', written: true });
+    } catch {
+      this.report('status-file', 'failed', { event: 'status-file', written: false });
+    }
+  }
+}
+
+// Writes next to the file, then renames: a reader sees the old text or the
+// new one, never a part of it.
+export async function writeFileAtomically(path, text) {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = path + '.tmp';
+  await writeFile(temporary, text, { mode: 0o644 });
+  await rename(temporary, path);
+}
+
+// ---------------------------------------------------------------------------
+// Payment events. phoenixd announces each payment it receives on a
+// WebSocket; the periodic check covers whatever was missed while the
+// connection was down.
+// ---------------------------------------------------------------------------
+
+const RECONNECT_MIN_MS = 2000;
+const RECONNECT_MAX_MS = 60_000;
+
+function sleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// Calls `onPayment` each time phoenixd announces a payment received, until
+// `signal` aborts. What the event says of the payment is not read further:
+// the note of its payer never reaches the log.
+export async function listenForPayments({
+  url,
+  getPassword,
+  onPayment,
+  signal,
+  log = () => {},
+  WebSocketImpl = WebSocket,
+  reconnectMinMs = RECONNECT_MIN_MS,
+  reconnectMaxMs = RECONNECT_MAX_MS,
+}) {
+  let wait = reconnectMinMs;
+  while (!signal.aborted) {
+    const password = await getPassword();
+    let opened = false;
+    if (password !== null) {
+      await new Promise((resolve) => {
+        let socket;
+        try {
+          socket = new WebSocketImpl(url, {
+            headers: { authorization: 'Basic ' + Buffer.from('sweep:' + password).toString('base64') },
+          });
+        } catch {
+          return resolve();
+        }
+        const close = () => socket.close();
+        signal.addEventListener('abort', close, { once: true });
+        socket.addEventListener('open', () => {
+          opened = true;
+          log({ event: 'listening' });
+          // A payment may have arrived while nothing was listening.
+          onPayment();
+        });
+        socket.addEventListener('message', (message) => {
+          let type;
+          try {
+            type = JSON.parse(String(message.data))?.type;
+          } catch {
+            return;
+          }
+          if (type === 'payment_received') onPayment();
+        });
+        socket.addEventListener('error', () => {});
+        socket.addEventListener('close', () => {
+          signal.removeEventListener('abort', close);
+          if (opened) log({ event: 'listener-closed' });
+          resolve();
+        });
+      });
+    }
+    wait = opened ? reconnectMinMs : Math.min(reconnectMaxMs, wait * 2);
+    await sleep(wait, signal);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
+
+function logLine(entry) {
+  console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
+}
+
+function main() {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    console.error('Configuration error: ' + error.message);
+    process.exit(1);
+  }
+  const sweeper = new Sweeper({ config, log: logLine });
+  const stopping = new AbortController();
+  const check = () => {
+    if (!stopping.signal.aborted) sweeper.check().catch(() => {});
+  };
+
+  logLine({
+    event: 'started',
+    chain: config.chain,
+    defaultThresholdSat: config.defaultThresholdSat,
+    checkIntervalSeconds: config.checkIntervalMs / 1000,
+  });
+  check();
+  // Once the start-up wait is over, and then at each interval.
+  const first = setTimeout(check, config.startupGraceMs + 1000);
+  const timer = setInterval(check, config.checkIntervalMs);
+  listenForPayments({
+    url: config.phoenixdUrl.replace(/^http/, 'ws') + '/websocket',
+    getPassword: async () => readPassword(await readText(config.passwordFile)),
+    onPayment: check,
+    signal: stopping.signal,
+    log: logLine,
+  });
+
+  let stopped = false;
+  for (const signalName of ['SIGTERM', 'SIGINT']) {
+    process.on(signalName, () => {
+      if (stopped) return;
+      stopped = true;
+      stopping.abort();
+      clearTimeout(first);
+      clearInterval(timer);
+      // A payment under way is left to phoenixd, which finishes it alone.
+      process.exit(0);
+    });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

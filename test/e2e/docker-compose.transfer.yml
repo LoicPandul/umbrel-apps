@@ -1,0 +1,19 @@
+# Third layer of the end-to-end run, for what no test can do on a real network
+# without funds: a balance that the automatic transfer sends. A stand-in takes
+# the place of phoenixd, at its address on its private network and on its data
+# directory, where it writes a full-access password as phoenixd does.
+# Used by test/e2e/testnet.sh on top of docker-compose.testnet.yml.
+
+services:
+  phoenixd:
+    image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
+    init: true
+    user: "1000:1000"
+    read_only: true
+    entrypoint: ["node", "/test/e2e/phoenixd-with-balance.mjs"]
+    command: !override []
+    environment:
+      PASSWORD: ${APP_SEED}
+      CONF_FILE: /phoenix/.phoenix/phoenix.conf
+    volumes:
+      - ${E2E_TEST_DIR}:/test:ro

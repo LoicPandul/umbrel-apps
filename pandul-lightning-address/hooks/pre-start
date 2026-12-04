@@ -3,10 +3,14 @@
 #
 # An update copies no data directory: the ones a new version needs are
 # created here, for the user the containers run as. Without it Docker would
-# create them for root, and the containers could not write to them.
+# create them for root, and neither the containers nor the owner of the
+# device could write to them.
 #
-#   nostr  the key of the zap receipts, written by the LNURL server
-#   tor    what Tor remembers between two starts, written by Tor
+#   nostr     the key of the zap receipts, written by the LNURL server
+#   tor       what Tor remembers between two starts, written by Tor
+#   sweep     the offer the automatic transfer pays, written by the owner
+#   settings  the threshold of the transfer, written by the page of the app
+#   status    what the transfer reports, written by the transfer
 
 set -euo pipefail
 
@@ -19,7 +23,7 @@ if [[ -L "${DATA_ROOT}" ]]; then
   exit 0
 fi
 
-for name in nostr tor; do
+for name in nostr tor sweep settings status; do
   directory="${DATA_ROOT}/${name}"
   if [[ -L "${directory}" ]]; then
     echo "pre-start: ${directory} is a symbolic link, left alone" >&2
@@ -29,3 +33,11 @@ for name in nostr tor; do
   chown --no-dereference 1000:1000 "${directory}"
   chmod 700 "${directory}"
 done
+
+# The transfer mounts this one file of phoenixd. Docker would make a
+# directory of a file that is not there yet, and phoenixd could not start:
+# before its first start, the file is created empty, and phoenixd fills it.
+CONF="${DATA_ROOT}/phoenixd/phoenix.conf"
+if [[ -d "${DATA_ROOT}/phoenixd" && ! -L "${DATA_ROOT}/phoenixd" && ! -e "${CONF}" && ! -L "${CONF}" ]]; then
+  install --mode 600 --owner 1000 --group 1000 /dev/null "${CONF}"
+fi

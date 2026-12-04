@@ -39,8 +39,8 @@ const membersOf = (network) => Object.keys(services).filter((name) => networksOf
 const addressOf = (name, network) => services[name]?.networks?.[network]?.ipv4_address;
 const mountsOf = (name) => (services[name]?.volumes ?? []).map((volume) => volume.source);
 
-test('the app has its four services', { skip }, () => {
-  assert.deepEqual(Object.keys(services).sort(), ['lnurl', 'phoenixd', 'tor', 'tunnel']);
+test('the app has its six services', { skip }, () => {
+  assert.deepEqual(Object.keys(services).sort(), ['dashboard', 'lnurl', 'phoenixd', 'sweep', 'tor', 'tunnel']);
 });
 
 test('every image is pinned by digest', { skip }, () => {
@@ -63,13 +63,20 @@ test('no container is privileged, on the host network or publishes a port', { sk
   }
 });
 
-test('phoenixd is reachable by the LNURL server only', { skip }, () => {
+test('phoenixd is reachable by the containers of the app only', { skip }, () => {
   assert.deepEqual(networksOf('phoenixd'), ['phoenixd']);
-  assert.deepEqual(membersOf('phoenixd'), ['lnurl', 'phoenixd']);
-  assert.equal(
-    services.lnurl.environment.PHOENIXD_URL,
-    'http://' + addressOf('phoenixd', 'phoenixd') + ':9740',
-  );
+  assert.deepEqual(membersOf('phoenixd'), ['dashboard', 'lnurl', 'phoenixd', 'sweep']);
+  for (const name of ['dashboard', 'lnurl', 'sweep']) {
+    assert.equal(
+      services[name].environment.PHOENIXD_URL,
+      'http://' + addressOf('phoenixd', 'phoenixd') + ':9740',
+      name,
+    );
+  }
+  // Each has its own address there, inside the subnet.
+  const addresses = membersOf('phoenixd').map((name) => addressOf(name, 'phoenixd'));
+  assert.equal(new Set(addresses).size, 4);
+  for (const address of addresses) assert.match(address, /^10\.47\.83\.[2-6]$/);
 });
 
 test('the tunnel reaches the LNURL server and nothing else of the device', { skip }, () => {
@@ -85,10 +92,14 @@ test('invoices are served to the tunnel only', { skip }, () => {
   assert.equal(environment.BIND_ADDRESS, addressOf('lnurl', 'tunnel'));
   assert.equal(environment.ALLOWED_PEER, addressOf('tunnel', 'tunnel'));
   assert.ok(addressOf('lnurl', 'tunnel') && addressOf('tunnel', 'tunnel'));
-  // The device's own page gets the listener that creates no invoice.
-  assert.ok(environment.STATUS_PORT);
-  assert.notEqual(environment.STATUS_PORT, environment.PORT ?? '8080');
-  assert.match(text, new RegExp('^      APP_PORT: ' + environment.STATUS_PORT + '$', 'm'));
+  // The page of the device is served by another container: this server has
+  // no second listener, and the gateway of the device is not sent to it.
+  assert.equal(environment.STATUS_PORT, undefined);
+  assert.equal(environment.STATUS_BIND_ADDRESS, undefined);
+  for (const [network, address] of Object.entries(services.lnurl.networks)) {
+    assert.doesNotMatch(text, new RegExp('APP_HOST: ' + (address?.ipv4_address ?? 'lnurl') + '$', 'm'), network);
+  }
+  assert.doesNotMatch(text, /APP_HOST: .*lnurl/);
   assert.deepEqual(networksOf('lnurl'), ['default', 'phoenixd', 'tor', 'tunnel']);
   assert.equal(services.lnurl.networks.default?.aliases, undefined);
 });
@@ -110,8 +121,11 @@ test('each secret is mounted or passed where it is needed, nowhere else', { skip
     .filter(([, service]) => JSON.stringify(service).includes(APP_SEED))
     .map(([name]) => name)
     .sort();
-  assert.deepEqual(holders, ['lnurl', 'phoenixd']);
+  // The limited-access password: phoenixd, which checks it, and its two readers.
+  assert.deepEqual(holders, ['dashboard', 'lnurl', 'phoenixd']);
   assert.equal(services.lnurl.environment.PHOENIXD_PASSWORD, APP_SEED);
+  assert.equal(services.dashboard.environment.PHOENIXD_PASSWORD, APP_SEED);
+  assert.deepEqual(services.phoenixd.command.slice(0, 2), ['--http-password-limited-access', APP_SEED]);
   // The tunnel token comes from a file, never from the compose file.
   assert.ok(services.tunnel.command.includes('--token-file'));
   assert.doesNotMatch(JSON.stringify(services.tunnel), /TUNNEL_TOKEN"|--token"/);
@@ -136,9 +150,142 @@ test('the invoices of a day of abuse stay small on the disk', { skip }, () => {
 });
 
 test('the containers that take requests have a memory ceiling', { skip }, () => {
-  for (const name of ['lnurl', 'tunnel', 'tor']) {
+  for (const name of ['lnurl', 'tunnel', 'tor', 'dashboard', 'sweep']) {
     assert.ok(Number(services[name].mem_limit) > 0, name);
   }
+});
+
+// --- the automatic transfer and the page of the app --------------------------
+
+const DATA = APP_DATA_DIR + '/data';
+const volumesOf = (name) =>
+  (services[name]?.volumes ?? []).map((volume) => [volume.source, volume.target, volume.read_only === true ? 'ro' : 'rw']);
+const holdersOf = (path) =>
+  Object.keys(services)
+    .filter((name) => mountsOf(name).some((source) => source === path || source.startsWith(path + '/')))
+    .sort();
+
+test('the transfer holds the full-access password and nothing else of phoenixd', { skip }, () => {
+  assert.deepEqual(volumesOf('sweep'), [
+    [APP_DATA_DIR + '/sweep.mjs', '/app/sweep.mjs', 'ro'],
+    [DATA + '/phoenixd/phoenix.conf', '/phoenixd/phoenix.conf', 'ro'],
+    [DATA + '/sweep', '/offer', 'ro'],
+    [DATA + '/settings', '/settings', 'ro'],
+    [DATA + '/status', '/status', 'rw'],
+  ]);
+  // The directory of phoenixd, where the seed is, is mounted by phoenixd
+  // alone; of what is in it, one file is mounted elsewhere, by the transfer.
+  assert.deepEqual(holdersOf(DATA + '/phoenixd'), ['phoenixd', 'sweep']);
+  const inside = Object.keys(services).flatMap((name) =>
+    mountsOf(name).filter((source) => source.startsWith(DATA + '/phoenixd')).map((source) => name + ' ' + source),
+  );
+  assert.deepEqual(inside.sort(), ['phoenixd ' + DATA + '/phoenixd', 'sweep ' + DATA + '/phoenixd/phoenix.conf']);
+  // No container mounts the data of the app as a whole.
+  for (const name of Object.keys(services)) {
+    for (const source of mountsOf(name)) assert.ok(source !== APP_DATA_DIR && source !== DATA, name);
+  }
+  // The password is read from that file, never passed in the compose file.
+  assert.doesNotMatch(JSON.stringify(services.sweep), new RegExp(APP_SEED));
+  assert.doesNotMatch(text, /http-password=|PHOENIXD_FULL|FULL_ACCESS/i);
+  assert.equal(services.sweep.environment.PHOENIXD_PASSWORD, undefined);
+  assert.equal(services.sweep.environment.PHOENIXD_CONF_FILE, '/phoenixd/phoenix.conf');
+});
+
+test('the transfer listens on no port and talks to phoenixd alone', { skip }, () => {
+  assert.deepEqual(networksOf('sweep'), ['phoenixd']);
+  assert.equal(services.sweep.ports, undefined);
+  assert.equal(services.sweep.expose, undefined);
+  assert.equal(services.sweep.read_only, true);
+  assert.equal(services.sweep.user, '1000:1000');
+  for (const name of ['PORT', 'BIND_ADDRESS', 'STATUS_PORT']) {
+    assert.equal(services.sweep.environment[name], undefined, name);
+  }
+  // The gateway of the device is sent to another container.
+  assert.doesNotMatch(text, new RegExp('APP_HOST: ' + addressOf('sweep', 'phoenixd').replaceAll('.', '\\.') + '$', 'm'));
+});
+
+test('the destination of the transfer is a file the transfer alone can read', { skip }, () => {
+  assert.deepEqual(holdersOf(DATA + '/sweep'), ['sweep']);
+  assert.equal(services.sweep.environment.SWEEP_OFFER_FILE, '/offer/offer');
+  // It comes from that file: no offer, and no other destination, is in the compose file.
+  assert.doesNotMatch(text, /lno1|lnbc|lnurl1|bc1[a-z0-9]{20}/i);
+  const names = Object.values(services).flatMap((service) => Object.keys(service.environment ?? {}));
+  assert.deepEqual(names.filter((name) => /OFFER|DESTINATION|ADDRESS$/.test(name)).sort(), [
+    'BIND_ADDRESS',
+    'BIND_ADDRESS',
+    'SWEEP_OFFER_FILE',
+  ]);
+});
+
+test('the page writes the threshold, the transfer writes its report, and neither the other', { skip }, () => {
+  assert.deepEqual(volumesOf('dashboard'), [
+    [APP_DATA_DIR + '/dashboard.mjs', '/app/dashboard.mjs', 'ro'],
+    [DATA + '/settings', '/settings', 'rw'],
+    [DATA + '/status', '/status', 'ro'],
+  ]);
+  assert.deepEqual(holdersOf(DATA + '/settings'), ['dashboard', 'sweep']);
+  assert.deepEqual(holdersOf(DATA + '/status'), ['dashboard', 'sweep']);
+  assert.equal(services.dashboard.read_only, true);
+  assert.equal(services.dashboard.user, '1000:1000');
+  for (const name of ['SWEEP_SETTINGS_FILE', 'SWEEP_STATUS_FILE', 'SWEEP_THRESHOLD_SAT']) {
+    assert.equal(services.dashboard.environment[name], services.sweep.environment[name], name);
+  }
+  assert.equal(services.sweep.environment.SWEEP_THRESHOLD_SAT, '1000');
+});
+
+test('the page is on a network of its own and answers the gateway of the device alone', { skip }, () => {
+  assert.deepEqual(networksOf('dashboard'), ['dashboard', 'phoenixd']);
+  // No other container is on that network, and the page is not on the one
+  // all apps share.
+  assert.deepEqual(membersOf('dashboard'), ['dashboard']);
+  assert.deepEqual(membersOf('default'), ['lnurl']);
+  const { environment } = services.dashboard;
+  const [subnet] = model.networks.dashboard.ipam.config;
+  assert.equal(environment.BIND_ADDRESS, addressOf('dashboard', 'dashboard'));
+  // The gateway of umbrelOS runs on the device, which has the first address
+  // of the network: the only peer the page answers.
+  assert.equal(environment.ALLOWED_PEER, subnet.gateway);
+  assert.equal(subnet.gateway, '10.47.83.17');
+  assert.notEqual(environment.ALLOWED_PEER, environment.BIND_ADDRESS);
+  assert.equal(services.dashboard.ports, undefined);
+  // The gateway is sent there, and it asks for a session of the device.
+  assert.match(text, new RegExp('^      APP_HOST: ' + environment.BIND_ADDRESS.replaceAll('.', '\\.') + '$', 'm'));
+  assert.match(text, new RegExp('^      APP_PORT: ' + environment.PORT + '$', 'm'));
+  assert.match(text, /^      PROXY_AUTH_ADD: "true"$/m);
+  assert.doesNotMatch(text, /PROXY_AUTH_WHITELIST|PROXY_AUTH_ADD: "?false|PROXY_TRUST_UPSTREAM/);
+});
+
+test('the network of the page comes after the first two, and none of the three is internal', { skip }, () => {
+  const subnets = ['phoenixd', 'tunnel', 'dashboard'].map((name) => model.networks[name].ipam.config[0].subnet);
+  assert.deepEqual(subnets, ['10.47.83.0/29', '10.47.83.8/29', '10.47.83.16/29']);
+  for (const name of ['phoenixd', 'tunnel', 'dashboard']) assert.notEqual(model.networks[name].internal, true, name);
+  assert.match(addressOf('dashboard', 'dashboard'), /^10\.47\.83\.(18|19|2[0-2])$/);
+});
+
+test('the LNURL server, which the Internet reaches, gained no right', { skip }, () => {
+  const { environment } = services.lnurl;
+  assert.deepEqual(Object.keys(environment).filter((name) => /^SWEEP_|CONF_FILE|OFFER/.test(name)), []);
+  assert.deepEqual(holdersOf(DATA + '/sweep').includes('lnurl'), false);
+  assert.deepEqual(holdersOf(DATA + '/settings').includes('lnurl'), false);
+  assert.deepEqual(holdersOf(DATA + '/status').includes('lnurl'), false);
+  // Nothing new is carried by the tunnel.
+  assert.deepEqual(membersOf('tunnel'), ['lnurl', 'tunnel']);
+});
+
+test('the transfer and the page accept the configuration of the compose file', { skip }, async () => {
+  const { loadTemplate } = await import('./helpers/load-template.mjs');
+  const sweep = (await loadTemplate('sweep.mjs')).module.loadConfig(services.sweep.environment);
+  assert.equal(sweep.defaultThresholdSat, 1000);
+  assert.equal(sweep.reportedChain, 'mainnet');
+  assert.equal(sweep.offerFile, '/offer/offer');
+  const page = (await loadTemplate('dashboard.mjs')).module.loadConfig(services.dashboard.environment);
+  assert.equal(page.defaultThresholdSat, 1000);
+  assert.equal(page.identifier, 'sats@pandul.fr');
+  assert.equal(page.allowedPeer, '10.47.83.17');
+  assert.equal(page.bindAddress, '10.47.83.18');
+  assert.equal(page.port, 8082);
+  assert.equal(page.settingsFile, sweep.settingsFile);
+  assert.equal(page.statusFile, sweep.statusFile);
 });
 
 test('phoenixd runs with explicit liquidity limits', { skip }, () => {
@@ -219,7 +366,7 @@ test('the networks of the app do not overlap', { skip }, () => {
   const subnets = Object.entries(model.networks)
     .filter(([name]) => name !== 'default')
     .map(([name, network]) => [name, network.ipam.config[0].subnet]);
-  assert.deepEqual(subnets.map(([name]) => name).sort(), ['phoenixd', 'tor', 'tor-out', 'tunnel']);
+  assert.deepEqual(subnets.map(([name]) => name).sort(), ['dashboard', 'phoenixd', 'tor', 'tor-out', 'tunnel']);
   const starts = subnets.map(([name, subnet]) => {
     const match = /^10\.47\.83\.(\d+)\/29$/.exec(subnet);
     assert.ok(match, name + ' is ' + subnet);

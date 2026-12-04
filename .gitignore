@@ -1,6 +1,10 @@
-# Rendered by umbrelOS from the template; never committed.
+# Rendered by umbrelOS from the templates; never committed.
 pandul-lightning-address/lnurl-server.mjs
-# What the app stores on the device: seed, database, tunnel token.
+pandul-lightning-address/sweep.mjs
+pandul-lightning-address/dashboard.mjs
+# What the app stores on the device: seed, database, tunnel token, offer.
 pandul-lightning-address/data/*/*
 !pandul-lightning-address/data/*/.gitkeep
+# Shipped empty, so that the file is there before phoenixd first starts.
+!pandul-lightning-address/data/phoenixd/phoenix.conf
 node_modules/

@@ -1,0 +1,1081 @@
+// The page the app shows on the device: balance, fee credit, last donations
+// and the state of the automatic transfer.
+//
+// It reads phoenixd with the limited-access password, which cannot send a
+// payment, and writes one thing: the threshold of the automatic transfer,
+// within fixed bounds. It never holds the full-access password, the seed or
+// the destination of the transfer. It answers one peer only, the gateway of
+// umbrelOS, which asks for a session of the device before it lets a request
+// through.
+//
+// One file, no dependency, no script sent to the browser. Umbrel copies it to
+// dashboard.mjs through its template pass, which substitutes shell-style
+// variables: this source must never contain a dollar sign followed by a
+// letter, an underscore or an opening brace. Strings are therefore built
+// with "+" and not with template literals.
+
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { constants } from 'node:fs';
+import { mkdir, open, rename, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { isIPv4, isIPv6 } from 'node:net';
+import { dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// ---------------------------------------------------------------------------
+// What the threshold may be set to. The transfer program carries the same
+// bounds and ignores a value outside them.
+// ---------------------------------------------------------------------------
+
+export const THRESHOLD_MIN_SAT = 500;
+export const THRESHOLD_MAX_SAT = 5_000_000;
+export const THRESHOLD_DEFAULT_SAT = 1000;
+
+const DONATIONS_SHOWN = 20;
+const MAX_ANSWER_BYTES = 512 * 1024;
+const MAX_FILE_BYTES = 16 * 1024;
+const MAX_FORM_BYTES = 1024;
+const MAX_COMMENT_LENGTH = 300;
+// The transfer program reports at least once a minute.
+const REPORT_STALE_AFTER_MS = 5 * 60_000;
+
+// ---------------------------------------------------------------------------
+// Text. Everything shown comes from somewhere else: the comment of a donor,
+// an answer of phoenixd, a file written by another program. All of it goes
+// through escapeHtml, and free text through plainText first.
+// ---------------------------------------------------------------------------
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+export function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => HTML_ESCAPES[char]);
+}
+
+// Control characters and the ones that cannot be seen or that reorder the
+// text around them would let a comment show something other than what it
+// says. Kept: the two joiners that scripts and emoji need.
+const UNSEEN = /(?:(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}])+/gu;
+
+export function plainText(value, maxLength = MAX_COMMENT_LENGTH) {
+  if (typeof value !== 'string') return '';
+  const cleaned = value.replace(UNSEEN, ' ').replace(/\s+/g, ' ').trim();
+  const characters = [...cleaned];
+  if (characters.length <= maxLength) return cleaned;
+  return characters.slice(0, maxLength).join('') + '…';
+}
+
+const SAT_FORMAT = new Intl.NumberFormat('en-US');
+const TIME_FORMAT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'UTC',
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+function formatSat(value) {
+  return SAT_FORMAT.format(value) + ' sat';
+}
+
+// A time in milliseconds, as a <time> element in UTC.
+function timeHtml(value) {
+  const date = new Date(value);
+  if (!isCount(value) || Number.isNaN(date.getTime())) return '';
+  return (
+    '<time datetime="' + escapeHtml(date.toISOString()) + '">' + escapeHtml(TIME_FORMAT.format(date)) + ' UTC</time>'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The files shared with the transfer program. Neither is trusted to be well
+// formed.
+// ---------------------------------------------------------------------------
+
+export function readThreshold(text) {
+  if (typeof text !== 'string' || text.length > MAX_FILE_BYTES) return null;
+  let value;
+  try {
+    value = JSON.parse(text)?.thresholdSat;
+  } catch {
+    return null;
+  }
+  if (!Number.isSafeInteger(value)) return null;
+  if (value < THRESHOLD_MIN_SAT || value > THRESHOLD_MAX_SAT) return null;
+  return value;
+}
+
+// What a person typed in the threshold field.
+export function parseThreshold(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!/^[0-9]{1,9}$/.test(text)) return null;
+  const value = Number(text);
+  if (value < THRESHOLD_MIN_SAT || value > THRESHOLD_MAX_SAT) return null;
+  return value;
+}
+
+const SWEEP_STATES = new Set([
+  'no-offer',
+  'invalid-offer',
+  'no-password',
+  'wrong-chain',
+  'phoenixd-unreachable',
+  'below-threshold',
+  'no-channel',
+  'starting',
+  'retry-later',
+  'sending',
+  'payment-pending',
+  'sent',
+  'failed',
+]);
+
+// The report of the transfer program, reduced to what the page shows.
+export function readSweepStatus(text) {
+  if (typeof text !== 'string' || text.length > MAX_FILE_BYTES) return null;
+  let saved;
+  try {
+    saved = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (saved === null || typeof saved !== 'object' || !isCount(saved.updatedAt)) return null;
+  const status = {
+    updatedAt: saved.updatedAt,
+    state: SWEEP_STATES.has(saved.state) ? saved.state : 'unknown',
+    thresholdSat: isCount(saved.thresholdSat) ? saved.thresholdSat : null,
+    offerHint: null,
+    nextAttemptAt: isCount(saved.nextAttemptAt) ? saved.nextAttemptAt : 0,
+    lastTransfer: null,
+    lastFailure: null,
+  };
+  // The hint is the start and the end of the offer, never the offer itself.
+  const hint = saved.offer?.hint;
+  if (typeof hint === 'string' && /^lno1[a-z0-9]{1,12}\.\.\.[a-z0-9]{1,12}$/.test(hint)) {
+    status.offerHint = hint;
+  }
+  const transfer = saved.lastTransfer;
+  if (transfer && isCount(transfer.at) && isCount(transfer.amountSat) && isCount(transfer.feeSat)) {
+    status.lastTransfer = { at: transfer.at, amountSat: transfer.amountSat, feeSat: transfer.feeSat };
+  }
+  const failure = saved.lastFailure;
+  if (failure && isCount(failure.at)) {
+    status.lastFailure = { at: failure.at, reason: plainText(failure.reason, 200) };
+  }
+  return status;
+}
+
+// Reads a small regular file. Whatever else bears its name reads as absent
+// (a link, a directory, a pipe that would never answer) or as empty (a file
+// too large to be one of ours): the status directory is written by another
+// container, and nothing put there may hang the page.
+export async function readText(path) {
+  let handle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = await handle.stat();
+    if (!stats.isFile()) return null;
+    if (stats.size > MAX_FILE_BYTES) return '';
+    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return bytesRead > MAX_FILE_BYTES ? '' : buffer.toString('utf8', 0, bytesRead);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+// Writes next to the file, then renames: the transfer program reads the old
+// threshold or the new one, never a part of it.
+async function writeFileAtomically(path, text) {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = path + '.tmp';
+  await writeFile(temporary, text, { mode: 0o644 });
+  await rename(temporary, path);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, from environment variables.
+// ---------------------------------------------------------------------------
+
+const PHOENIXD_CHAINS = { mainnet: 'mainnet', testnet: 'testnet3' };
+
+export class ConfigError extends Error {}
+
+function envText(env, name, fallback) {
+  const value = env[name]?.trim();
+  if (value) return value;
+  if (fallback !== undefined) return fallback;
+  throw new ConfigError(name + ' is required');
+}
+
+function envInteger(env, name, fallback, { min, max }) {
+  const raw = env[name]?.trim();
+  if (!raw) return fallback;
+  if (!/^\d{1,15}$/.test(raw)) throw new ConfigError(name + ' must be a whole number');
+  const value = Number(raw);
+  if (value < min || value > max) {
+    throw new ConfigError(name + ' must be between ' + min + ' and ' + max);
+  }
+  return value;
+}
+
+function envAddress(env, name, fallback) {
+  const value = envText(env, name, fallback);
+  if (value && !isIPv4(value) && !isIPv6(value)) {
+    throw new ConfigError(name + ' must be an IP address');
+  }
+  return value;
+}
+
+// The address of a TCP peer, with an IPv4 address written as IPv4 even when
+// the socket reports it mapped into IPv6.
+export function peerAddress(address) {
+  if (typeof address !== 'string') return '';
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  return (mapped ? mapped[1] : address).toLowerCase();
+}
+
+export function loadConfig(env = process.env) {
+  const chain = envText(env, 'PHOENIXD_CHAIN', 'mainnet');
+  if (!Object.hasOwn(PHOENIXD_CHAINS, chain)) {
+    throw new ConfigError('PHOENIXD_CHAIN must be mainnet or testnet');
+  }
+  let phoenixdUrl;
+  try {
+    phoenixdUrl = new URL(envText(env, 'PHOENIXD_URL'));
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError('PHOENIXD_URL is not a URL');
+  }
+  if (phoenixdUrl.protocol !== 'http:' || phoenixdUrl.username || phoenixdUrl.password) {
+    throw new ConfigError('PHOENIXD_URL must be a plain http URL without credentials');
+  }
+  const identifier = envText(env, 'LNURL_IDENTIFIER', 'Lightning Address');
+  if (identifier.length > 100) throw new ConfigError('LNURL_IDENTIFIER is too long');
+  return {
+    identifier,
+    chain,
+    reportedChain: PHOENIXD_CHAINS[chain],
+    phoenixdUrl: phoenixdUrl.origin,
+    phoenixdPassword: envText(env, 'PHOENIXD_PASSWORD'),
+    phoenixdTimeoutMs: envInteger(env, 'PHOENIXD_TIMEOUT_MS', 5000, { min: 100, max: 60_000 }),
+    port: envInteger(env, 'PORT', 8081, { min: 1, max: 65_535 }),
+    bindAddress: envAddress(env, 'BIND_ADDRESS', '0.0.0.0'),
+    // The only address allowed to connect: the gateway of the device. Empty:
+    // anyone who can reach the port.
+    allowedPeer: peerAddress(envAddress(env, 'ALLOWED_PEER', '')),
+    settingsFile: envText(env, 'SWEEP_SETTINGS_FILE'),
+    statusFile: envText(env, 'SWEEP_STATUS_FILE'),
+    defaultThresholdSat: envInteger(env, 'SWEEP_THRESHOLD_SAT', THRESHOLD_DEFAULT_SAT, {
+      min: THRESHOLD_MIN_SAT,
+      max: THRESHOLD_MAX_SAT,
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// phoenixd reader. Every call is a GET of something to show; with the
+// limited-access password phoenixd would refuse a payment anyway.
+// ---------------------------------------------------------------------------
+
+export class PhoenixdError extends Error {}
+
+async function readBounded(response, limit) {
+  if (Number(response.headers.get('content-length')) > limit) {
+    await response.body?.cancel();
+    throw new PhoenixdError('phoenixd sent an oversized answer');
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body ?? []) {
+    size += chunk.byteLength;
+    if (size > limit) throw new PhoenixdError('phoenixd sent an oversized answer');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+export class PhoenixdReader {
+  constructor({ baseUrl, password, timeoutMs = 5000, fetchImpl = fetch }) {
+    this.baseUrl = baseUrl;
+    this.timeoutMs = timeoutMs;
+    this.fetch = fetchImpl;
+    this.authorization = 'Basic ' + Buffer.from('dashboard:' + password).toString('base64');
+  }
+
+  async get(path) {
+    const failure = (error) =>
+      error instanceof PhoenixdError
+        ? error
+        : new PhoenixdError(
+            error?.name === 'TimeoutError' ? 'phoenixd did not answer in time' : 'phoenixd is unreachable',
+          );
+    let response;
+    try {
+      response = await this.fetch(this.baseUrl + path, {
+        method: 'GET',
+        headers: { authorization: this.authorization, accept: 'application/json' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (error) {
+      throw failure(error);
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new PhoenixdError(
+        response.status === 401
+          ? 'phoenixd refused the password'
+          : 'phoenixd answered HTTP ' + response.status,
+      );
+    }
+    let text;
+    try {
+      text = await readBounded(response, MAX_ANSWER_BYTES);
+    } catch (error) {
+      throw failure(error);
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new PhoenixdError('phoenixd sent an unreadable answer');
+    }
+  }
+
+  async balance() {
+    const body = await this.get('/getbalance');
+    if (!isCount(body?.balanceSat) || !isCount(body?.feeCreditSat)) {
+      throw new PhoenixdError('phoenixd sent no balance');
+    }
+    return { balanceSat: body.balanceSat, feeCreditSat: body.feeCreditSat };
+  }
+
+  async node() {
+    const body = await this.get('/getinfo');
+    if (typeof body?.chain !== 'string' || !Array.isArray(body.channels)) {
+      throw new PhoenixdError('phoenixd sent no node information');
+    }
+    return {
+      chain: plainText(body.chain, 20),
+      version: plainText(body.version, 40),
+      channels: body.channels.slice(0, 20).map((channel) => ({
+        state: plainText(channel?.state, 40) || 'Unknown',
+        inboundSat: isCount(channel?.inboundLiquiditySat) ? channel.inboundLiquiditySat : 0,
+      })),
+    };
+  }
+
+  // The last payments received, the newest first.
+  async donations() {
+    const body = await this.get('/payments/incoming?limit=' + DONATIONS_SHOWN);
+    if (!Array.isArray(body)) throw new PhoenixdError('phoenixd sent no payment list');
+    return body
+      .filter((payment) => isCount(payment?.receivedSat))
+      .slice(0, DONATIONS_SHOWN)
+      .map((payment) => ({
+        at: isCount(payment.completedAt) ? payment.completedAt : payment.createdAt,
+        amountSat: payment.receivedSat,
+        // LNURL donors leave their comment as the external id, BOLT12 payers
+        // as the payer note.
+        comment: plainText(payment.externalId) || plainText(payment.payerNote),
+      }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The page.
+// ---------------------------------------------------------------------------
+
+const CHANNEL_STATES = { Normal: 'Open', Offline: 'Offline', Syncing: 'Connecting' };
+
+// Everything the page shows, gathered in one go. A part that could not be
+// read is null and the page says so.
+export async function gather({ config, phoenixd, readFileText = readText, clock = Date.now }) {
+  const [balance, node, donations, settingsText, statusText] = await Promise.all([
+    phoenixd.balance().catch(() => null),
+    phoenixd.node().catch(() => null),
+    phoenixd.donations().catch(() => null),
+    readFileText(config.settingsFile),
+    readFileText(config.statusFile),
+  ]);
+  return {
+    now: clock(),
+    identifier: config.identifier,
+    expectedChain: config.reportedChain,
+    balance,
+    node,
+    donations,
+    thresholdSat: readThreshold(settingsText) ?? config.defaultThresholdSat,
+    sweep: readSweepStatus(statusText),
+  };
+}
+
+function row(label, value, note) {
+  return (
+    '<div class="row"><dt>' + label + '</dt><dd class="value">' + value + '</dd>' +
+    (note ? '<dd class="note">' + note + '</dd>' : '') + '</div>'
+  );
+}
+
+function balanceSection(model) {
+  const { balance, node } = model;
+  if (balance === null || node === null) {
+    return (
+      '<section aria-labelledby="balance-title"><h2 id="balance-title">Balance</h2>' +
+      '<p class="notice problem" role="status">The node did not answer. It may still be starting: ' +
+      'reload this page in a minute.</p></section>'
+    );
+  }
+  const open = node.channels.filter((channel) => channel.state === 'Normal');
+  const inboundSat = open.reduce((sum, channel) => sum + channel.inboundSat, 0);
+  const states = node.channels.map((channel) => CHANNEL_STATES[channel.state] ?? channel.state);
+  const rows = [
+    row(
+      'Fee credit',
+      escapeHtml(formatSat(balance.feeCreditSat)),
+      'Held by ACINQ to pay for the next channel. It cannot be withdrawn.',
+    ),
+  ];
+  if (node.channels.length === 0) {
+    rows.push(
+      row(
+        'Channel',
+        'None yet',
+        'Donations add to the fee credit until it covers the cost of the first channel.',
+      ),
+    );
+  } else {
+    rows.push(row('Can still receive', escapeHtml(formatSat(inboundSat))));
+    rows.push(row('Channel', escapeHtml(states.join(', '))));
+  }
+  const wrongChain =
+    node.chain === model.expectedChain
+      ? ''
+      : '<p class="notice problem" role="status">The node runs on ' + escapeHtml(node.chain) +
+        ', not on ' + escapeHtml(model.expectedChain) + '.</p>';
+  return (
+    '<section aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
+    wrongChain +
+    '<p class="balance"><span class="amount">' + escapeHtml(formatSat(balance.balanceSat)) +
+    '</span> <span class="unit">spendable</span></p>' +
+    '<dl class="rows">' + rows.join('') + '</dl></section>'
+  );
+}
+
+// One sentence on what the transfer is doing, and whether it is a problem.
+function transferState(model) {
+  const { sweep, now } = model;
+  if (sweep === null) {
+    return { problem: true, text: 'The transfer service has not reported yet.' };
+  }
+  if (now - sweep.updatedAt > REPORT_STALE_AFTER_MS) {
+    return {
+      problem: true,
+      html: 'The transfer service has not reported since ' + timeHtml(sweep.updatedAt) + '.',
+    };
+  }
+  const threshold = escapeHtml(formatSat(sweep.thresholdSat ?? model.thresholdSat));
+  switch (sweep.state) {
+    case 'no-offer':
+      return {
+        problem: true,
+        needsOffer: true,
+        text: 'Off: no offer file yet. Nothing is sent until the offer of your wallet is in place.',
+      };
+    case 'invalid-offer':
+      return {
+        problem: true,
+        needsOffer: true,
+        text: 'Off: the offer file does not hold a BOLT12 offer. Nothing is sent.',
+      };
+    case 'no-password':
+    case 'wrong-chain':
+    case 'phoenixd-unreachable':
+      return { problem: true, text: 'The transfer service cannot reach the node. Nothing is sent.' };
+    case 'no-channel':
+      return { problem: false, text: 'On. Waiting for a channel that can send.' };
+    case 'starting':
+    case 'sending':
+    case 'payment-pending':
+      return { problem: false, text: 'On. A transfer is on its way.' };
+    case 'retry-later':
+    case 'failed':
+      return {
+        problem: true,
+        html:
+          'The last transfer failed. Next try' +
+          (sweep.nextAttemptAt > now ? ' after ' + timeHtml(sweep.nextAttemptAt) : ' within a minute') + '.',
+      };
+    case 'below-threshold':
+    case 'sent':
+      return { problem: false, html: 'On. The balance is sent once it reaches ' + threshold + '.' };
+    default:
+      return { problem: true, text: 'The transfer service reports a state this page does not know.' };
+  }
+}
+
+// Where the destination of the transfer is set: a file, by hand. The page
+// has no field for it, on purpose.
+const OFFER_HELP =
+  '<p>To turn it on, open Settings, Advanced settings, Terminal in umbrelOS, choose umbrelOS, ' +
+  'and write the BOLT12 offer of your wallet (it starts with lno1) to this file:</p>' +
+  '<pre><code>~/umbrel/app-data/pandul-lightning-address/data/sweep/offer</code></pre>';
+
+function transferSection(model, form) {
+  const { sweep } = model;
+  const state = transferState(model);
+  const rows = [];
+  if (sweep?.offerHint) rows.push(row('Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'));
+  rows.push(
+    row(
+      'Last transfer',
+      sweep?.lastTransfer
+        ? escapeHtml(formatSat(sweep.lastTransfer.amountSat))
+        : 'None yet',
+      sweep?.lastTransfer
+        ? timeHtml(sweep.lastTransfer.at) + ', fee ' + escapeHtml(formatSat(sweep.lastTransfer.feeSat))
+        : '',
+    ),
+  );
+  if (sweep?.lastFailure) {
+    rows.push(
+      row(
+        'Last failure',
+        timeHtml(sweep.lastFailure.at),
+        sweep.lastFailure.reason ? escapeHtml(sweep.lastFailure.reason) : '',
+      ),
+    );
+  }
+
+  const describedBy = 'threshold-help' + (form.error ? ' threshold-error' : '');
+  const pending =
+    form.saved && sweep?.thresholdSat !== model.thresholdSat ? ' In use within a minute.' : '';
+  return (
+    '<section id="transfer" aria-labelledby="transfer-title">' +
+    '<h2 id="transfer-title">Automatic transfer</h2>' +
+    '<p class="' + (state.problem ? 'notice problem' : 'state') + '">' +
+    (state.html ?? escapeHtml(state.text)) + '</p>' +
+    (state.needsOffer ? OFFER_HELP : '') +
+    '<dl class="rows">' + rows.join('') + '</dl>' +
+    '<form method="post" action="/threshold" novalidate>' +
+    '<input type="hidden" name="token" value="' + escapeHtml(form.token) + '">' +
+    '<label for="threshold">Send when the balance reaches</label>' +
+    '<div class="field">' +
+    '<span class="input"><input id="threshold" name="thresholdSat" type="text" inputmode="numeric" ' +
+    'autocomplete="off" maxlength="9" required value="' + escapeHtml(form.value) + '" ' +
+    'aria-describedby="' + describedBy + '"' +
+    (form.error ? ' aria-invalid="true" autofocus' : '') + '> <span class="suffix">sat</span></span>' +
+    '<button type="submit">Save threshold</button></div>' +
+    (form.error ? '<p id="threshold-error" class="error" role="alert">' + escapeHtml(form.error) + '</p>' : '') +
+    (form.saved ? '<p class="saved" role="status">Threshold saved.' + pending + '</p>' : '') +
+    // The error already gives the bounds: the help does not say them twice.
+    '<p id="threshold-help" class="help">' +
+    (form.error
+      ? ''
+      : 'Between ' + escapeHtml(SAT_FORMAT.format(THRESHOLD_MIN_SAT)) + ' and ' +
+        escapeHtml(formatSat(THRESHOLD_MAX_SAT)) + '. ') +
+    'Each transfer costs 4 sat plus 0.4%.</p>' +
+    '</form></section>'
+  );
+}
+
+function donationsSection(model) {
+  const { donations } = model;
+  const title = '<section aria-labelledby="donations-title"><h2 id="donations-title">Last donations</h2>';
+  if (donations === null) {
+    return title + '<p class="notice problem">The node did not send its payments.</p></section>';
+  }
+  if (donations.length === 0) return title + '<p class="state">No donations yet.</p></section>';
+  const rows = donations.map(
+    (donation) =>
+      '<tr role="row"><td role="cell" class="when">' + timeHtml(donation.at) + '</td>' +
+      '<td role="cell" class="sat">' + escapeHtml(formatSat(donation.amountSat)) + '</td>' +
+      '<td role="cell" class="comment" dir="auto">' +
+      (donation.comment ? escapeHtml(donation.comment) : '<span class="hidden">No comment</span>') +
+      '</td></tr>',
+  );
+  return (
+    title +
+    '<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Received</th>' +
+    '<th role="columnheader" scope="col" class="sat">Amount</th>' +
+    '<th role="columnheader" scope="col">Comment</th></tr></thead>' +
+    '<tbody role="rowgroup">' + rows.join('') + '</tbody></table></section>'
+  );
+}
+
+const SEED_SECTION =
+  '<section aria-labelledby="seed-title"><h2 id="seed-title">Seed backup</h2>' +
+  '<p>The 12 words of the node are not shown on this page. To read them, open Settings, ' +
+  'Advanced settings, Terminal in umbrelOS, choose App, then Lightning Address, and run:</p>' +
+  '<pre><code>cat /phoenix/.phoenix/seed.dat</code></pre></section>';
+
+function document(title, body) {
+  return (
+    '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">' +
+    '<title>' + escapeHtml(title) + '</title>' +
+    '<link rel="icon" href="/icon.svg" type="image/svg+xml">' +
+    '<link rel="stylesheet" href="/style.css"></head><body><main>' + body + '</main></body></html>'
+  );
+}
+
+// `form` carries the state of the threshold form: its token, the value to
+// show, an error to print under it, whether it was just saved.
+export function renderPage(model, form) {
+  const footer =
+    model.node === null
+      ? ''
+      : '<footer><p>phoenixd ' + escapeHtml(model.node.version) + ' on ' + escapeHtml(model.node.chain) +
+        '</p></footer>';
+  const title = form.error
+    ? 'Threshold not saved - Lightning Address'
+    : form.saved
+      ? 'Threshold saved - Lightning Address'
+      : 'Lightning Address';
+  return document(
+    title,
+    '<h1 translate="no">' + escapeHtml(model.identifier) + '</h1>' +
+      balanceSection(model) +
+      transferSection(model, form) +
+      donationsSection(model) +
+      SEED_SECTION +
+      footer,
+  );
+}
+
+function renderMessage(title, text) {
+  return document(
+    title + ' - Lightning Address',
+    '<h1>' + escapeHtml(title) + '</h1><p>' + escapeHtml(text) + '</p>' +
+      '<p><a href="/">Open the balance page</a></p>',
+  );
+}
+
+const ICON =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1d5b3f"/>' +
+  '<path d="M18 5 8 18h7l-1 9 10-13h-7z" fill="#f2f5f0"/></svg>';
+
+// The donations as a list of blocks instead of a table: date and amount on
+// one line, the comment under them.
+const NARROW_TABLE = [
+  '  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }',
+  '  tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-4); padding-block: var(--space-3); border-block-start: 1px solid var(--rule); }',
+  '  tbody tr:first-child { border-block-start: 0; padding-block-start: 0; }',
+  '  td { display: block; padding: 0; border: 0; }',
+  '  .when { white-space: normal; padding-inline-end: 0; }',
+  '  .sat { padding-inline-end: 0; }',
+  '  .comment { grid-column: 1 / -1; }',
+];
+
+// Spacing steps of 4, 8, 12, 16, 24, 32 and 48 px; three text sizes and two
+// weights; one accent, on the button and the focus ring.
+export const STYLE = [
+  ':root {',
+  '  color-scheme: light dark;',
+  '  --green-50: #f2f5f0; --green-25: #fbfcfa; --green-200: #c9d3ca; --green-500: #6b7a70;',
+  '  --green-600: #4f5d54; --green-800: #1d5b3f; --green-850: #174a33; --green-950: #16201a;',
+  '  --night-950: #101a14; --night-900: #16231b; --night-700: #2b3b30; --night-400: #7e9285;',
+  '  --night-300: #a3b3a7; --night-200: #86cfa4; --night-150: #a2dcb9; --night-50: #e3ebe4;',
+  '  --amber-800: #7a4e00; --amber-300: #e3b35b; --red-800: #9e2a2b; --red-300: #f0958f;',
+  '  --paper: var(--green-50); --surface: var(--green-25); --ink: var(--green-950);',
+  '  --ink-muted: var(--green-600); --rule: var(--green-200); --control-border: var(--green-500);',
+  '  --accent: var(--green-800); --accent-hover: var(--green-850); --on-accent: #ffffff;',
+  '  --focus: var(--green-800); --warning: var(--amber-800); --danger: var(--red-800);',
+  '  --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem; --space-4: 1rem;',
+  '  --space-6: 1.5rem; --space-8: 2rem; --space-12: 3rem;',
+  '  --text-small: 0.875rem; --text-body: 1rem; --text-balance: 2.25rem; --radius: 0.375rem;',
+  '}',
+  '@media (prefers-color-scheme: dark) {',
+  '  :root {',
+  '    --paper: var(--night-950); --surface: var(--night-900); --ink: var(--night-50);',
+  '    --ink-muted: var(--night-300); --rule: var(--night-700); --control-border: var(--night-400);',
+  '    --accent: var(--night-200); --accent-hover: var(--night-150); --on-accent: var(--night-950);',
+  '    --focus: var(--night-200); --warning: var(--amber-300); --danger: var(--red-300);',
+  '  }',
+  '}',
+  '*, *::before, *::after { box-sizing: border-box; }',
+  'html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }',
+  'body {',
+  '  margin: 0; background: var(--paper); color: var(--ink);',
+  '  font: var(--text-body)/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;',
+  '  -webkit-font-smoothing: antialiased;',
+  '}',
+  'main { max-width: 42rem; margin-inline: auto; padding: var(--space-8) var(--space-4) var(--space-12); }',
+  'h1, h2 { margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 1.3; }',
+  'h1 { overflow-wrap: anywhere; }',
+  'h2 { margin-block-end: var(--space-3); }',
+  'p { margin: 0; }',
+  'section { margin-block-start: var(--space-12); }',
+  'h1 + section { margin-block-start: var(--space-6); }',
+  '.hidden {',
+  '  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;',
+  '  clip-path: inset(50%); white-space: nowrap; border: 0;',
+  '}',
+  '.balance { margin-block-end: var(--space-6); line-height: 1.1; }',
+  '.balance .amount {',
+  '  font-size: var(--text-balance); font-weight: 600; letter-spacing: -0.02em;',
+  '  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;',
+  '}',
+  '.balance .unit { color: var(--ink-muted); white-space: nowrap; }',
+  '.rows { margin: 0; border-block-end: 1px solid var(--rule); }',
+  '.row {',
+  '  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-4);',
+  '  padding-block: var(--space-3); border-block-start: 1px solid var(--rule);',
+  '}',
+  '.row dt { color: var(--ink-muted); }',
+  '.row dd { margin: 0; }',
+  '.row .value { text-align: end; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }',
+  '.row .note { grid-column: 1 / -1; color: var(--ink-muted); font-size: var(--text-small); overflow-wrap: anywhere; }',
+  'code { font: inherit; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }',
+  '.state, .notice { margin-block-end: var(--space-3); }',
+  '.notice {',
+  '  padding: var(--space-3) var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius);',
+  '  background: var(--surface);',
+  '}',
+  '.problem { color: var(--warning); }',
+  '.notice.problem { border-inline-start: var(--space-1) solid var(--warning); }',
+  'form { margin-block-start: var(--space-6); }',
+  'label { display: block; margin-block-end: var(--space-2); }',
+  '.field { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }',
+  '.input { display: inline-flex; align-items: center; gap: var(--space-2); }',
+  '.suffix { color: var(--ink-muted); }',
+  'input[type="text"] {',
+  '  width: 9rem; max-width: 100%; min-height: 2.75rem; padding: var(--space-2) var(--space-3);',
+  '  border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--surface);',
+  '  color: var(--ink); font: inherit; font-variant-numeric: tabular-nums;',
+  '}',
+  'input[aria-invalid="true"] { border-color: var(--danger); }',
+  'button {',
+  '  min-height: 2.75rem; padding: var(--space-2) var(--space-4); border: 1px solid transparent;',
+  '  border-radius: var(--radius); background: var(--accent); color: var(--on-accent); font: inherit;',
+  '  font-weight: 600; white-space: nowrap; cursor: pointer;',
+  '}',
+  '@media (hover: hover) { button:hover { background: var(--accent-hover); } }',
+  'button:active { background: var(--accent-hover); }',
+  ':focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }',
+  '.help, .error, .saved { margin-block-start: var(--space-2); font-size: var(--text-small); }',
+  '.help { color: var(--ink-muted); }',
+  '.saved { font-weight: 600; }',
+  '.error { color: var(--danger); }',
+  'table { width: 100%; border-collapse: collapse; border-block-end: 1px solid var(--rule); }',
+  'th, td { padding: var(--space-3) 0; border-block-start: 1px solid var(--rule); text-align: start; vertical-align: top; }',
+  'th { border-block-start: 0; padding-block-start: 0; color: var(--ink-muted); font-size: var(--text-small); font-weight: 400; }',
+  '.when { color: var(--ink-muted); white-space: nowrap; padding-inline-end: var(--space-4); }',
+  '.sat { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-6); }',
+  '.comment { width: 100%; overflow-wrap: anywhere; }',
+  'pre {',
+  '  margin: var(--space-3) 0 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--rule);',
+  '  border-radius: var(--radius); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere;',
+  '}',
+  'pre + .rows { margin-block-start: var(--space-6); }',
+  'a { color: inherit; text-underline-offset: 0.15em; }',
+  'footer { margin-block-start: var(--space-12); color: var(--ink-muted); font-size: var(--text-small); }',
+  ':target { scroll-margin-block-start: var(--space-4); }',
+  // On a narrow screen, and wherever enlarged text leaves the table as
+  // little room (the second rule measures in the size of the text).
+  '@media (max-width: 34rem) {',
+  ...NARROW_TABLE,
+  '}',
+  'section { container-type: inline-size; }',
+  '@container (max-width: 32rem) {',
+  ...NARROW_TABLE,
+  '}',
+  '',
+].join('\n');
+
+// ---------------------------------------------------------------------------
+// HTTP layer.
+// ---------------------------------------------------------------------------
+
+const SECURITY_HEADERS = {
+  // Nothing but this page's own stylesheet and icon is ever loaded, and no
+  // script at all: a comment that got through the escaping would still be
+  // inert.
+  'content-security-policy':
+    "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+  'x-content-type-options': 'nosniff',
+  // Not "no-referrer": with it a browser posts the form with "Origin: null",
+  // and the page could not tell its own form from a forged one.
+  'referrer-policy': 'same-origin',
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
+  'cache-control': 'no-store',
+};
+
+function hostOf(value) {
+  return typeof value === 'string' ? value.trim().toLowerCase() : '';
+}
+
+// A form post is taken from this page alone: the browser names the page a
+// request comes from in Origin, and that must be the host this page was
+// reached at. Another site, or another app of the device on its own port,
+// has another origin.
+export function isSameOrigin(headers) {
+  const fetchSite = headers['sec-fetch-site'];
+  if (fetchSite !== undefined && fetchSite !== 'same-origin') return false;
+  const origin = headers.origin;
+  if (typeof origin !== 'string') return false;
+  let originHost;
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    originHost = url.host.toLowerCase();
+  } catch {
+    return false;
+  }
+  // The gateway passes the Host of the browser on, and repeats it in
+  // x-forwarded-host.
+  const hosts = [hostOf(headers.host), hostOf(headers['x-forwarded-host'])].filter(Boolean);
+  if (hosts.length === 0) return false;
+  return hosts.every((host) => host === originHost);
+}
+
+function sameToken(given, expected) {
+  if (typeof given !== 'string') return false;
+  const a = Buffer.from(given, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function readForm(request) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      resolve(value);
+    };
+    request.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > MAX_FORM_BYTES) {
+        // The rest is not read; the caller answers, then ends the connection.
+        request.pause();
+        finish(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on('end', () => finish(new URLSearchParams(Buffer.concat(chunks).toString('utf8'))));
+    request.on('error', () => finish(null));
+    request.on('close', () => finish(null));
+  });
+}
+
+export function createHandler({
+  config,
+  phoenixd,
+  log = () => {},
+  clock = Date.now,
+  readFileText = readText,
+  writeSettings = writeFileAtomically,
+  token = randomBytes(32).toString('hex'),
+}) {
+  function send(request, response, status, type, body, extraHeaders = {}) {
+    response.writeHead(status, {
+      ...SECURITY_HEADERS,
+      ...extraHeaders,
+      'content-type': type,
+      'content-length': Buffer.byteLength(body),
+    });
+    response.end(request.method === 'HEAD' ? undefined : body);
+    return status;
+  }
+  const html = (request, response, status, body) =>
+    send(request, response, status, 'text/html; charset=utf-8', body);
+  const message = (request, response, status, title, text) =>
+    html(request, response, status, renderMessage(title, text));
+
+  async function page(request, response, status, form) {
+    const model = await gather({ config, phoenixd, readFileText, clock });
+    return html(
+      request,
+      response,
+      status,
+      renderPage(model, { token, value: String(model.thresholdSat), ...form }),
+    );
+  }
+
+  async function saveThreshold(request, response, entry) {
+    const type = String(request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+    if (type !== 'application/x-www-form-urlencoded') {
+      return message(request, response, 415, 'Not saved', 'This page only takes its own form.');
+    }
+    if (!isSameOrigin(request.headers)) {
+      entry.refused = 'origin';
+      return message(request, response, 403, 'Not saved', 'The request did not come from this page.');
+    }
+    const form = await readForm(request);
+    if (form === null) {
+      response.once('finish', () => request.destroy());
+      return message(request, response, 413, 'Not saved', 'The form sent too much.');
+    }
+    if (!sameToken(form.get('token'), token)) {
+      entry.refused = 'token';
+      return message(
+        request,
+        response,
+        403,
+        'Not saved',
+        'This page was out of date. Open it again and save once more.',
+      );
+    }
+    const raw = form.getAll('thresholdSat').length === 1 ? form.get('thresholdSat') : '';
+    const thresholdSat = parseThreshold(raw);
+    if (thresholdSat === null) {
+      entry.refused = 'value';
+      return page(request, response, 422, {
+        value: plainText(raw, 12),
+        error:
+          'Enter a whole number of sats between ' + SAT_FORMAT.format(THRESHOLD_MIN_SAT) +
+          ' and ' + SAT_FORMAT.format(THRESHOLD_MAX_SAT) + '.',
+      });
+    }
+    try {
+      await writeSettings(config.settingsFile, JSON.stringify({ thresholdSat }) + '\n');
+    } catch {
+      entry.refused = 'write';
+      return page(request, response, 500, {
+        value: String(thresholdSat),
+        error: 'The threshold could not be written to the device. Nothing changed.',
+      });
+    }
+    entry.thresholdSat = thresholdSat;
+    response.writeHead(303, { ...SECURITY_HEADERS, location: '/?saved=1#transfer', 'content-length': 0 });
+    response.end();
+    return 303;
+  }
+
+  async function route(request, response, entry) {
+    const queryStart = request.url.indexOf('?');
+    const path = queryStart === -1 ? request.url : request.url.slice(0, queryStart);
+    const reading = request.method === 'GET' || request.method === 'HEAD';
+
+    if (path === '/threshold') {
+      entry.route = 'threshold';
+      if (request.method !== 'POST') {
+        return send(request, response, 405, 'text/plain; charset=utf-8', 'Method not allowed\n', { allow: 'POST' });
+      }
+      return saveThreshold(request, response, entry);
+    }
+    if (!reading) {
+      return send(request, response, 405, 'text/plain; charset=utf-8', 'Method not allowed\n', {
+        allow: 'GET, HEAD',
+      });
+    }
+    if (path === '/') {
+      entry.route = 'page';
+      const saved = queryStart !== -1 && request.url.slice(queryStart + 1) === 'saved=1';
+      return page(request, response, 200, { saved });
+    }
+    if (path === '/style.css') return send(request, response, 200, 'text/css; charset=utf-8', STYLE);
+    if (path === '/icon.svg') return send(request, response, 200, 'image/svg+xml', ICON);
+    return message(request, response, 404, 'Page not found', 'This app has one page.');
+  }
+
+  return async function handle(request, response) {
+    const startedAt = clock();
+    // Neither the URL, the headers nor what the page shows reaches the log.
+    const entry = { route: 'other', method: request.method };
+    try {
+      entry.status = await route(request, response, entry);
+    } catch (error) {
+      entry.error = error.message;
+      entry.status = response.headersSent
+        ? response.statusCode
+        : send(request, response, 500, 'text/plain; charset=utf-8', 'Internal error\n');
+    }
+    entry.ms = clock() - startedAt;
+    log(entry);
+  };
+}
+
+const PEER_REFUSED_REPORT_INTERVAL_MS = 60_000;
+
+export function createHttpServer(options) {
+  const { config, log = () => {}, clock = Date.now } = options;
+  const server = createServer(
+    {
+      headersTimeout: 10_000,
+      requestTimeout: 15_000,
+      connectionsCheckingInterval: 5_000,
+      keepAliveTimeout: 5_000,
+    },
+    createHandler(options),
+  );
+  server.maxConnections = 32;
+  server.maxRequestsPerSocket = 100;
+
+  if (config.allowedPeer) {
+    let lastReport = -Infinity;
+    server.on('connection', (socket) => {
+      const peer = peerAddress(socket.remoteAddress);
+      if (peer === config.allowedPeer) return;
+      // Dropped before a byte is read.
+      socket.destroy();
+      const now = clock();
+      if (now - lastReport >= PEER_REFUSED_REPORT_INTERVAL_MS) {
+        lastReport = now;
+        log({ event: 'peer-refused', peer });
+      }
+    });
+  }
+  return server;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point.
+// ---------------------------------------------------------------------------
+
+function logLine(entry) {
+  console.log(JSON.stringify({ time: new Date().toISOString(), ...entry }));
+}
+
+function main() {
+  let config;
+  try {
+    config = loadConfig();
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    console.error('Configuration error: ' + error.message);
+    process.exit(1);
+  }
+  const phoenixd = new PhoenixdReader({
+    baseUrl: config.phoenixdUrl,
+    password: config.phoenixdPassword,
+    timeoutMs: config.phoenixdTimeoutMs,
+  });
+  const server = createHttpServer({ config, phoenixd, log: logLine });
+  // An address that is not there yet, or a port already taken: say so and
+  // leave, the container is started again.
+  server.on('error', (error) => {
+    console.error('Cannot listen on ' + config.bindAddress + ':' + config.port + ' (' + error.code + ')');
+    process.exit(1);
+  });
+  server.listen(config.port, config.bindAddress, () => {
+    logLine({ event: 'listening', port: config.port, chain: config.chain });
+  });
+
+  let stopped = false;
+  for (const signalName of ['SIGTERM', 'SIGINT']) {
+    process.on(signalName, () => {
+      if (stopped) return;
+      stopped = true;
+      server.close(() => process.exit(0));
+      server.closeIdleConnections();
+      setTimeout(() => process.exit(0), 3000).unref();
+    });
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

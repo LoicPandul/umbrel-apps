@@ -18,9 +18,19 @@ services:
       - "20000"
       - --max-fee-credit
       - 50k
-    volumes: !override
-      # A throwaway volume: the test seed disappears with it.
-      - phoenixd-data:/phoenix/.phoenix
+    # Its data directory is the one of the app, as on a device: the transfer
+    # mounts one file of it. testnet.sh empties it when the run ends, and the
+    # test seed with it.
+
+  sweep:
+    environment:
+      PHOENIXD_CHAIN: testnet
+      # A run cannot wait a minute for each check.
+      SWEEP_CHECK_INTERVAL_SECONDS: 5
+
+  dashboard:
+    environment:
+      PHOENIXD_CHAIN: testnet
 
   lnurl:
     environment:
@@ -87,6 +97,3 @@ services:
       - ${E2E_DIR}/tunnel-stand-in.mjs:/stand-in.mjs:ro
     ports:
       - "127.0.0.1:${E2E_PORT:-18080}:8080"
-
-volumes:
-  phoenixd-data:

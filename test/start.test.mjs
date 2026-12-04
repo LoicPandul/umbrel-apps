@@ -207,7 +207,90 @@ test('the hook creates the directory of the key for the server, after an update 
   assert.equal(statSync(join(app, 'data', 'nostr')).mode & 0o777, 0o700);
   assert.equal(readFileSync(join(app, 'data', 'nostr', 'key'), 'utf8'), 'kept\n');
   assert.equal(statSync(join(app, 'data', 'nostr', 'key')).mode & 0o777, 0o600);
-  assert.deepEqual(readdirSync(join(app, 'data')).sort(), ['nostr', 'phoenixd', 'tor']);
+  // With it, the directories of the automatic transfer and of the page.
+  assert.deepEqual(readdirSync(join(app, 'data')).sort(), ['nostr', 'phoenixd', 'settings', 'status', 'sweep', 'tor']);
+});
+
+test('the hook creates the directories of the transfer and of the page', { skip: ownsAsDevice }, () => {
+  const app = appWithHook();
+  mkdirSync(join(app, 'data', 'phoenixd'), { recursive: true });
+  assert.equal(runHook(app).status, 0);
+  for (const name of ['sweep', 'settings', 'status']) {
+    const created = statSync(join(app, 'data', name));
+    assert.equal(created.mode & 0o777, 0o700, name);
+    assert.equal(created.uid, 1000, name);
+    assert.equal(created.gid, 1000, name);
+    assert.deepEqual(readdirSync(join(app, 'data', name)), [], name);
+  }
+
+  // Run at every start: the offer and the threshold are left as they are.
+  writeFileSync(join(app, 'data', 'sweep', 'offer'), 'lno1kept\n', { mode: 0o600 });
+  writeFileSync(join(app, 'data', 'settings', 'sweep.json'), '{"thresholdSat":2500}\n');
+  chmodSync(join(app, 'data', 'sweep'), 0o777);
+  assert.equal(runHook(app).status, 0);
+  assert.equal(statSync(join(app, 'data', 'sweep')).mode & 0o777, 0o700);
+  assert.equal(readFileSync(join(app, 'data', 'sweep', 'offer'), 'utf8'), 'lno1kept\n');
+  assert.equal(statSync(join(app, 'data', 'sweep', 'offer')).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(app, 'data', 'settings', 'sweep.json'), 'utf8'), '{"thresholdSat":2500}\n');
+});
+
+test('the hook leaves the file of phoenixd ready to be mounted, and never touches a written one', { skip: ownsAsDevice }, () => {
+  // Docker makes a directory of a file that is not there: phoenixd could
+  // not start. Before its first start the file is there, empty.
+  const app = appWithHook();
+  mkdirSync(join(app, 'data', 'phoenixd'), { recursive: true });
+  assert.equal(runHook(app).status, 0);
+  const conf = join(app, 'data', 'phoenixd', 'phoenix.conf');
+  assert.equal(statSync(conf).isFile(), true);
+  assert.equal(statSync(conf).size, 0);
+  assert.equal(statSync(conf).mode & 0o777, 0o600);
+  assert.equal(statSync(conf).uid, 1000);
+  assert.deepEqual(readdirSync(join(app, 'data', 'phoenixd')), ['phoenix.conf']);
+
+  // After an update the file holds the passwords: it is not rewritten.
+  writeFileSync(conf, 'http-password=kept\n');
+  writeFileSync(join(app, 'data', 'phoenixd', 'seed.dat'), 'kept too\n', { mode: 0o600 });
+  const { ino } = statSync(conf);
+  assert.equal(runHook(app).status, 0);
+  assert.equal(readFileSync(conf, 'utf8'), 'http-password=kept\n');
+  assert.equal(statSync(conf).ino, ino);
+  assert.equal(readFileSync(join(app, 'data', 'phoenixd', 'seed.dat'), 'utf8'), 'kept too\n');
+
+  // The directory of phoenixd is never created by the hook: the app ships it.
+  const bare = appWithHook();
+  assert.equal(runHook(bare).status, 0);
+  assert.equal(existsSync(join(bare, 'data', 'phoenixd')), false);
+});
+
+test('the hook follows no symbolic link for the transfer either', { skip: ownsAsDevice }, () => {
+  const target = directory();
+  chmodSync(target, 0o755);
+  const app = appWithHook();
+  mkdirSync(join(app, 'data'));
+  for (const name of ['sweep', 'settings', 'status', 'phoenixd']) symlinkSync(target, join(app, 'data', name));
+  const linked = runHook(app);
+  assert.equal(linked.status, 0);
+  assert.equal(statSync(target).mode & 0o777, 0o755);
+  assert.deepEqual(readdirSync(target), []);
+  // The directory that is not a link is still made ready.
+  assert.equal(statSync(join(app, 'data', 'nostr')).mode & 0o777, 0o700);
+
+  // A link in place of the file of phoenixd is left alone as well.
+  const other = appWithHook();
+  mkdirSync(join(other, 'data', 'phoenixd'), { recursive: true });
+  const elsewhere = join(target, 'elsewhere');
+  symlinkSync(elsewhere, join(other, 'data', 'phoenixd', 'phoenix.conf'));
+  assert.equal(runHook(other).status, 0);
+  assert.equal(existsSync(elsewhere), false);
+  assert.deepEqual(readdirSync(target), []);
+});
+
+test('the app ships the file of phoenixd empty, and the new directories empty', () => {
+  const app = fileURLToPath(new URL('../pandul-lightning-address/', import.meta.url));
+  assert.equal(statSync(join(app, 'data', 'phoenixd', 'phoenix.conf')).size, 0);
+  for (const name of ['sweep', 'settings', 'status']) {
+    assert.deepEqual(readdirSync(join(app, 'data', name)), ['.gitkeep'], name);
+  }
 });
 
 test('the hook creates the directory of Tor the same way, and leaves what Tor wrote', { skip: ownsAsDevice }, () => {

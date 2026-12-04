@@ -142,7 +142,9 @@ for (const [name, id] of [['phoenixd', phoenixd], ['lnurl', lnurl]]) {
 step('no other route answers; phoenixd and the LNURL server publish no port');
 
 // 6. phoenixd sits on its private network only: the LNURL container reaches
-// its API, a container on the network shared with other apps does not.
+// its API, a container on the network shared with other apps does not. No
+// container of the app is on that network: `neighbour`, which stands for
+// another app, is alone there.
 const tunnel = container('tunnel');
 const inspected = (id) => JSON.parse(docker('inspect', id))[0];
 const inspect = inspected(lnurl);
@@ -156,10 +158,12 @@ const torNetwork = project + '_tor';
 const torOutNetwork = project + '_tor-out';
 assert.deepEqual(Object.keys(networksOf(phoenixdInspect)), [privateNetwork]);
 assert.deepEqual(Object.keys(networksOf(tunnelInspect)), [tunnelNetwork]);
-assert.deepEqual(
-  Object.keys(networksOf(inspect)).sort(),
-  [sharedNetwork, privateNetwork, tunnelNetwork, torNetwork].sort(),
+assert.deepEqual(Object.keys(networksOf(inspect)).sort(), [privateNetwork, tunnelNetwork, torNetwork].sort());
+const onSharedNetwork = Object.values(JSON.parse(docker('network', 'inspect', sharedNetwork))[0].Containers).map(
+  (member) => member.Name,
 );
+assert.equal(onSharedNetwork.length, 1, onSharedNetwork.join(' '));
+assert.match(onSharedNetwork[0], /neighbour/);
 const environment = Object.fromEntries(
   inspect.Config.Env.map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]),
 );
@@ -182,33 +186,65 @@ step('phoenixd is on its private network only; its API is closed to the shared n
 assert.deepEqual(phoenixdInspect.Config.Cmd, ['--chain', 'testnet', ...app.phoenixd.command]);
 step('phoenixd runs with the app options: ' + app.phoenixd.command.slice(2).join(' '));
 
-// 8. Invoices are for the tunnel alone. From the network shared with other
-// apps, the invoice listener cannot be reached at either of its addresses;
-// from the tunnel's own network, any other address is turned away.
+// 8. Invoices are for the tunnel alone. The LNURL server has no address on
+// the network shared with other apps, and from there the invoice listener
+// cannot be reached at any address the server has; from the tunnel's own
+// network, any other address than the tunnel is turned away.
 const get =
   'fetch(process.argv[1], { signal: AbortSignal.timeout(4000) })' +
   '.then(async (answer) => console.log(answer.status + " " + (await answer.text())), () => console.log("closed"));';
 const from = (network, url) =>
   docker('run', '--rm', '--network', network, '--entrypoint', 'node', inspect.Config.Image, '-e', get, url).trim();
-const sharedSide = networksOf(inspect)[sharedNetwork].IPAddress;
+assert.equal(networksOf(inspect)[sharedNetwork], undefined);
 const tunnelSide = networksOf(inspect)[tunnelNetwork].IPAddress;
+const serverAddresses = Object.values(networksOf(inspect)).map((membership) => membership.IPAddress);
+assert.deepEqual([...serverAddresses].sort(), ['10.47.83.11', '10.47.83.27', '10.47.83.3']);
 const invoicePort = environment.PORT ?? '8080';
 assert.equal(environment.BIND_ADDRESS, tunnelSide);
 assert.equal(environment.ALLOWED_PEER, networksOf(tunnelInspect)[tunnelNetwork].IPAddress);
-assert.equal(from(sharedNetwork, 'http://' + sharedSide + ':' + invoicePort + callback.pathname + query), 'closed');
-assert.equal(from(sharedNetwork, 'http://' + tunnelSide + ':' + invoicePort + callback.pathname + query), 'closed');
+// Several requests at once from one container put on a network.
+const getAll =
+  'Promise.all(process.argv.slice(1).map((url) => fetch(url, { signal: AbortSignal.timeout(4000) })' +
+  '.then(async (answer) => answer.status + " " + (await answer.text()), () => "closed")))' +
+  '.then((answers) => console.log(JSON.stringify(answers)));';
+const fromAll = (network, urls) =>
+  JSON.parse(docker('run', '--rm', '--network', network, '--entrypoint', 'node', inspect.Config.Image, '-e', getAll, ...urls));
+const invoiceUrls = serverAddresses.map((address) => 'http://' + address + ':' + invoicePort + callback.pathname + query);
+assert.deepEqual(fromAll(sharedNetwork, invoiceUrls), invoiceUrls.map(() => 'closed'));
+// Not turned away by the server: never delivered to it. A connection that
+// reached the server would open at the address it listens on and be refused
+// at once at the others; from the shared network none gets any answer. From
+// the network of the tunnel the same probe opens, before the server drops it.
+const knock =
+  'Promise.all(process.argv.slice(2).map((host) => new Promise((resolve) => {' +
+  ' const socket = require("node:net").connect({ host, port: Number(process.argv[1]), timeout: 4000 });' +
+  ' const end = (word) => { resolve(word); socket.destroy(); };' +
+  ' socket.on("connect", () => end("open"));' +
+  ' socket.on("timeout", () => end("no answer"));' +
+  ' socket.on("error", (error) => end(error.code));' +
+  '}))).then((answers) => console.log(JSON.stringify(answers)));';
+const knockFrom = (network, addresses) =>
+  JSON.parse(docker('run', '--rm', '--network', network, '--entrypoint', 'node', inspect.Config.Image, '-e', knock, invoicePort, ...addresses));
+const knocks = knockFrom(sharedNetwork, serverAddresses);
+for (const [index, answer] of knocks.entries()) {
+  assert.match(answer, /^(no answer|EHOSTUNREACH|ENETUNREACH)$/, serverAddresses[index] + ' from the shared network: ' + answer);
+}
+assert.deepEqual(knockFrom(tunnelNetwork, [tunnelSide]), ['open']);
 assert.equal(from(tunnelNetwork, 'http://' + tunnelSide + ':' + invoicePort + callback.pathname + query), 'closed');
-step('the invoice listener answers the tunnel only: closed to the shared network and to its own');
+step('the invoice listener answers the tunnel only: out of reach of the shared network (' + knocks.join(', ') + '), closed to its own');
 
 // 9. The LNURL server has no second listener any more: what the app shows on
 // the device is the page of another container (checks 19 to 25). Nothing of
-// the server answers on the network shared with other apps.
+// the server answers from the network shared with other apps, at any of its
+// addresses.
 assert.equal(environment.STATUS_PORT, undefined);
-for (const port of ['8081', '8082', invoicePort]) {
-  assert.equal(from(sharedNetwork, 'http://' + sharedSide + ':' + port + '/.well-known/lnurlp/sats'), 'closed', port);
-}
+const lookupUrls = serverAddresses.flatMap((address) =>
+  ['8081', '8082', invoicePort].map((port) => 'http://' + address + ':' + port + '/.well-known/lnurlp/sats'),
+);
+assert.equal(lookupUrls.length, 9);
+assert.deepEqual(fromAll(sharedNetwork, lookupUrls), lookupUrls.map(() => 'closed'));
 assert.equal(invoicesOfThisRun().length, 1, 'an invoice was created from the shared network');
-step('the LNURL server answers nothing on the network shared with other apps');
+step('the LNURL server is off the network shared with other apps: no address there, and nothing of it answers from there');
 
 // The way out of the zap receipts: the proxy is on its two networks only,
 // and its port is on a network that leads nowhere else. The LNURL server
@@ -295,8 +331,11 @@ assert.doesNotMatch(logs, /phoenixd-wrong-chain/);
 step('the start-up probe reports phoenixd ready on testnet3');
 
 // 13. The logs name the peer that was turned away, and hold neither the
-// comment, the invoice nor the password.
-assert.match(logs, /"event":"peer-refused","peer":"10\.47\.83\.1[2-4]"/);
+// comment, the invoice nor the password. That peer is the probe of check 8,
+// at the one address left on the network of the tunnel: no connection from
+// anywhere else ever reached the listener.
+assert.match(logs, /"event":"peer-refused","peer":"10\.47\.83\.12"/);
+assert.doesNotMatch(logs, /"event":"peer-refused","peer":"(?!10\.47\.83\.12")/);
 const password = environment.PHOENIXD_PASSWORD;
 assert.ok(password.length >= 32);
 for (const secret of [COMMENT, encodeURIComponent(COMMENT), answer.pr, password]) {
@@ -381,8 +420,12 @@ step('phoenixd tells the limited password that the invoice is unpaid, and knows 
 
 // 18. Unpaid: no receipt. The relay of the run was never sent an event, the
 // relay the zap request names besides was never contacted, and the logs
-// hold nothing of the zap request.
+// hold nothing of the zap request. Both relays are on a network of the
+// server, which could have reached them without the proxy.
 await sleep(8000);
+for (const name of ['relay', 'decoy']) {
+  assert.ok(Object.keys(networksOf(inspected(container(name)))).includes(tunnelNetwork), name + ' is out of reach of the server');
+}
 const relayLogs = docker('logs', container('relay'));
 const decoyLogs = docker('logs', container('decoy'));
 assert.match(relayLogs, /"listening":8443/);

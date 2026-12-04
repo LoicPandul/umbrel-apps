@@ -100,8 +100,28 @@ test('invoices are served to the tunnel only', { skip }, () => {
     assert.doesNotMatch(text, new RegExp('APP_HOST: ' + (address?.ipv4_address ?? 'lnurl') + '$', 'm'), network);
   }
   assert.doesNotMatch(text, /APP_HOST: .*lnurl/);
-  assert.deepEqual(networksOf('lnurl'), ['default', 'phoenixd', 'tor', 'tunnel']);
-  assert.equal(services.lnurl.networks.default?.aliases, undefined);
+  // Its three networks are private to the app: it has no address on the one
+  // all apps share.
+  assert.deepEqual(networksOf('lnurl'), ['phoenixd', 'tor', 'tunnel']);
+  assert.equal(services.lnurl.networks.default, undefined);
+});
+
+test('no container of the app is on the network all apps share', { skip }, () => {
+  // umbrelOS names that network `default` for every app. A service that
+  // lists no network, or lists that one, would be put on it.
+  for (const [name, service] of Object.entries(services)) {
+    assert.ok(networksOf(name).length > 0, name + ' lists no network');
+    assert.ok(!networksOf(name).includes('default'), name);
+    assert.equal(service.network_mode, undefined, name);
+    for (const membership of Object.values(service.networks)) {
+      assert.match(String(membership?.ipv4_address), /^10\.47\.83\.\d+$/, name);
+    }
+  }
+  assert.deepEqual(membersOf('default'), []);
+  assert.equal(model.networks.default, undefined);
+  assert.doesNotMatch(text, /^\s+default:/m);
+  // Neither is one reached by its name or by the address it has there.
+  assert.doesNotMatch(text, /umbrel_main_network|external:|10\.21\.\d+\.\d+/);
 });
 
 test('each secret is mounted or passed where it is needed, nowhere else', { skip }, () => {
@@ -238,7 +258,7 @@ test('the page is on a network of its own and answers the gateway of the device 
   // No other container is on that network, and the page is not on the one
   // all apps share.
   assert.deepEqual(membersOf('dashboard'), ['dashboard']);
-  assert.deepEqual(membersOf('default'), ['lnurl']);
+  assert.deepEqual(membersOf('default'), []);
   const { environment } = services.dashboard;
   const [subnet] = model.networks.dashboard.ipam.config;
   assert.equal(environment.BIND_ADDRESS, addressOf('dashboard', 'dashboard'));

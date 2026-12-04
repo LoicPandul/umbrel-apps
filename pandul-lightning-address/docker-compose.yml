@@ -88,8 +88,10 @@ services:
       # never sees the address of the device. The proxy is given the name of
       # the relay and resolves it at the far end. Without Tor, no receipt.
       NOSTR_PROXY: socks5h://10.47.83.26:9050
+    # Kept off the network that all Umbrel apps share, like every container
+    # of this app: the container that answers requests from the Internet has
+    # no address there.
     networks:
-      default:
       phoenixd:
         ipv4_address: 10.47.83.3
       tunnel:

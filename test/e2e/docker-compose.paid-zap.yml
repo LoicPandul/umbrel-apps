@@ -3,8 +3,10 @@
 # place of phoenixd, at its address on its private network.
 #
 # Nothing here needs the Internet any more, so the LNURL server is left with
-# no way to it: every network it is on becomes internal. A zap receipt can
-# then only leave through the proxy.
+# no way to it: the two networks it is on that lead to the Internet become
+# internal, like the one of the proxy already is. A zap receipt can then only
+# leave through the proxy, or straight to the relay of the run, which is on
+# the network of the tunnel with the server: the run tells which way it took.
 # Used by test/e2e/testnet.sh on top of docker-compose.testnet.yml.
 
 services:
@@ -28,8 +30,6 @@ services:
       edge:
 
 networks:
-  default:
-    internal: true
   phoenixd:
     internal: true
   tunnel:

@@ -51,9 +51,11 @@ services:
       - ${E2E_TEST_DIR}:/test:ro
 
   # A local relay over TLS, with a certificate made for the run. It is on the
-  # far side of the proxy, where the proxy resolves its name, and on the
-  # network shared with the LNURL server as well: the server could reach it
-  # without the proxy, and must never do so.
+  # far side of the proxy, where the proxy resolves its name, and on a
+  # network of the LNURL server as well, the one of the tunnel: the server
+  # could reach it without the proxy, by its name or by its address, and must
+  # never do so. On a device that direct way exists too: the networks of
+  # phoenixd and of the tunnel lead to the Internet.
   relay: &relay
     image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
     init: true
@@ -68,23 +70,41 @@ services:
       - ${E2E_TEST_DIR}:/test:ro
       - ${E2E_CERTS}:/certs:ro
     networks:
-      default:
+      tunnel:
+        # Fixed addresses, so that it never takes the one of another container.
+        ipv4_address: 10.47.83.13
         aliases:
           - relay.zaps.test
       tor-out:
-        # A fixed address, so that it never takes the one of the proxy.
         ipv4_address: 10.47.83.35
         aliases:
           - relay.zaps.test
 
   # A second relay, off the list of the server, that a zap request names:
-  # nothing must ever connect to it.
+  # nothing must ever connect to it. Within reach of the server as well.
   decoy:
     <<: *relay
     networks:
-      default:
+      tunnel:
+        ipv4_address: 10.47.83.14
         aliases:
           - decoy.zaps.test
+
+  # Another app of the device, on the network that all apps share. No
+  # container of this app is on that network any more: the run puts this one
+  # there, and asks from there for everything the app must keep closed.
+  neighbour:
+    image: node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f
+    init: true
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command: ["sleep", "infinity"]
+    networks:
+      default:
 
   # No tunnel is opened: a local stand-in takes the connector's place, with
   # its address, its network and its restrictions, and is the only container

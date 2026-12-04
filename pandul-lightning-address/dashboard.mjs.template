@@ -423,11 +423,35 @@ function row(label, value, note) {
   );
 }
 
+const GAUGE_TICKS = 50;
+const LONG_BALANCE_SAT = 100_000_000;
+
+// How far the balance is from the threshold that sends it, as a ruler of
+// ticks: a drawing of two numbers the page already gives in words. Only
+// while the transfer is on: off, the balance is not on its way anywhere.
+function gaugeSection(model) {
+  if (transferState(model).problem) return '';
+  const thresholdSat = model.sweep.thresholdSat ?? model.thresholdSat;
+  const { balanceSat } = model.balance;
+  // Full once the threshold is reached, and never before.
+  const reached = balanceSat >= thresholdSat;
+  const ticks = reached
+    ? GAUGE_TICKS
+    : Math.min(GAUGE_TICKS - 1, Math.floor((balanceSat / thresholdSat) * GAUGE_TICKS));
+  const threshold = escapeHtml(formatSat(thresholdSat));
+  return (
+    '<div class="gauge" aria-hidden="true">' +
+    '<span class="on"></span>'.repeat(ticks) + '<span></span>'.repeat(GAUGE_TICKS - ticks) +
+    '</div><p class="scale">' +
+    (reached ? 'Threshold of ' + threshold + ' reached' : 'Next transfer at ' + threshold) + '</p>'
+  );
+}
+
 function balanceSection(model) {
   const { balance, node } = model;
   if (balance === null || node === null) {
     return (
-      '<section aria-labelledby="balance-title"><h2 id="balance-title">Balance</h2>' +
+      '<section class="node" aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
       '<p class="notice problem" role="status">The node did not answer. It may still be starting: ' +
       'reload this page in a minute.</p></section>'
     );
@@ -459,11 +483,13 @@ function balanceSection(model) {
       ? ''
       : '<p class="notice problem" role="status">The node runs on ' + escapeHtml(node.chain) +
         ', not on ' + escapeHtml(model.expectedChain) + '.</p>';
+  // A balance of nine digits or more is set smaller, to stay on one line.
+  const amountClass = balance.balanceSat >= LONG_BALANCE_SAT ? 'amount long' : 'amount';
   return (
-    '<section aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
+    '<section class="node" aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
     wrongChain +
-    '<p class="balance"><span class="amount">' + escapeHtml(formatSat(balance.balanceSat)) +
-    '</span> <span class="unit">spendable</span></p>' +
+    '<div class="reading"><p class="balance"><span class="' + amountClass + '">' + escapeHtml(formatSat(balance.balanceSat)) +
+    '</span> <span class="unit">spendable</span></p>' + gaugeSection(model) + '</div>' +
     '<dl class="rows">' + rows.join('') + '</dl></section>'
   );
 }
@@ -568,7 +594,7 @@ function transferSection(model, form) {
   const pending =
     form.saved && sweep?.thresholdSat !== model.thresholdSat ? ' In use within a minute.' : '';
   return (
-    '<section id="transfer" aria-labelledby="transfer-title">' +
+    '<section id="transfer" class="panel" aria-labelledby="transfer-title">' +
     '<h2 id="transfer-title">Automatic transfer</h2>' +
     '<p class="' + (state.problem ? 'notice problem' : 'state') + '">' +
     (state.html ?? escapeHtml(state.text)) + '</p>' +
@@ -598,7 +624,7 @@ function transferSection(model, form) {
 
 function donationsSection(model) {
   const { donations } = model;
-  const title = '<section aria-labelledby="donations-title"><h2 id="donations-title">Last donations</h2>';
+  const title = '<section class="panel list" aria-labelledby="donations-title"><h2 id="donations-title">Last donations</h2>';
   if (donations === null) {
     return title + '<p class="notice problem">The node did not send its payments.</p></section>';
   }
@@ -621,7 +647,7 @@ function donationsSection(model) {
 }
 
 const SEED_SECTION =
-  '<section aria-labelledby="seed-title"><h2 id="seed-title">Seed backup</h2>' +
+  '<section class="panel aside" aria-labelledby="seed-title"><h2 id="seed-title">Seed backup</h2>' +
   '<p>The 12 words of the node are not shown on this page. To read them, open Settings, ' +
   'Advanced settings, Terminal in umbrelOS, choose App, then Lightning Address, and run:</p>' +
   '<pre><code>cat /phoenix/.phoenix/seed.dat</code></pre></section>';
@@ -631,6 +657,8 @@ function document(title, body) {
     '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">' +
+    // The bar of a phone browser takes the colour of the band under it.
+    '<meta name="theme-color" content="#111111">' +
     '<title>' + escapeHtml(title) + '</title>' +
     '<link rel="icon" href="/icon.svg" type="image/svg+xml">' +
     '<link rel="stylesheet" href="/style.css"></head><body><main>' + body + '</main></body></html>'
@@ -650,34 +678,38 @@ export function renderPage(model, form) {
     : form.saved
       ? 'Threshold saved - Lightning Address'
       : 'Lightning Address';
+  // The band holds the address and the state of the node; the rest sits in
+  // columns under it.
   return document(
     title,
-    '<h1 translate="no">' + escapeHtml(model.identifier) + '</h1>' +
-      balanceSection(model) +
+    '<div class="band"><div class="wrap"><h1 translate="no">' + escapeHtml(model.identifier) + '</h1>' +
+      balanceSection(model) + '</div></div>' +
+      '<div class="wrap columns">' +
       transferSection(model, form) +
       donationsSection(model) +
       SEED_SECTION +
-      footer,
+      footer + '</div>',
   );
 }
 
 function renderMessage(title, text) {
   return document(
     title + ' - Lightning Address',
-    '<h1>' + escapeHtml(title) + '</h1><p>' + escapeHtml(text) + '</p>' +
-      '<p><a href="/">Open the balance page</a></p>',
+    '<div class="band"><div class="wrap"><h1>' + escapeHtml(title) + '</h1></div></div>' +
+      '<div class="wrap message"><p>' + escapeHtml(text) + '</p>' +
+      '<p><a href="/">Open the balance page</a></p></div>',
   );
 }
 
 const ICON =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#1d5b3f"/>' +
-  '<path d="M18 5 8 18h7l-1 9 10-13h-7z" fill="#f2f5f0"/></svg>';
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#111111"/>' +
+  '<path d="M18 5 8 18h7l-1 9 10-13h-7z" fill="#d9541e"/></svg>';
 
 // The donations as a list of blocks instead of a table: date and amount on
 // one line, the comment under them.
 const NARROW_TABLE = [
   '  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }',
-  '  tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-4); padding-block: var(--space-3); border-block-start: 1px solid var(--rule); }',
+  '  tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: var(--space-4); padding-block: var(--space-3); border-block-start: 1px solid var(--border); }',
   '  tbody tr:first-child { border-block-start: 0; padding-block-start: 0; }',
   '  td { display: block; padding: 0; border: 0; }',
   '  .when { white-space: normal; padding-inline-end: 0; }',
@@ -685,118 +717,201 @@ const NARROW_TABLE = [
   '  .comment { grid-column: 1 / -1; }',
 ];
 
-// Spacing steps of 4, 8, 12, 16, 24, 32 and 48 px; three text sizes and two
-// weights; one accent, on the button and the focus ring.
+// The look is the one of pandul.fr: ink on cream, one burnt orange, square
+// corners, rules instead of boxes, no shadow. Colours come in two layers:
+// the palette, named by hue, and the roles the rules below use. The band is
+// black in both themes; the dark theme gives the page under it the roles of
+// a dark ground. Spacing steps of 4, 8, 12, 16, 24, 32, 48 and 64 px; three
+// text sizes (and one more for a balance too long for the largest) and two
+// weights. The orange marks two things: how far the balance has come, and
+// what needs a look.
 export const STYLE = [
   ':root {',
   '  color-scheme: light dark;',
-  '  --green-50: #f2f5f0; --green-25: #fbfcfa; --green-200: #c9d3ca; --green-500: #6b7a70;',
-  '  --green-600: #4f5d54; --green-800: #1d5b3f; --green-850: #174a33; --green-950: #16201a;',
-  '  --night-950: #101a14; --night-900: #16231b; --night-700: #2b3b30; --night-400: #7e9285;',
-  '  --night-300: #a3b3a7; --night-200: #86cfa4; --night-150: #a2dcb9; --night-50: #e3ebe4;',
-  '  --amber-800: #7a4e00; --amber-300: #e3b35b; --red-800: #9e2a2b; --red-300: #f0958f;',
-  '  --paper: var(--green-50); --surface: var(--green-25); --ink: var(--green-950);',
-  '  --ink-muted: var(--green-600); --rule: var(--green-200); --control-border: var(--green-500);',
-  '  --accent: var(--green-800); --accent-hover: var(--green-850); --on-accent: #ffffff;',
-  '  --focus: var(--green-800); --warning: var(--amber-800); --danger: var(--red-800);',
+  '  --cream-100: #f3eee3; --cream-200: #e5ddcd; --cream-300: #d3cfc6; --cream-400: #bdb4a5;',
+  '  --stone-500: #7e7568; --stone-700: #57504a;',
+  '  --ink-700: #43403c; --ink-800: #353433; --ink-900: #211f1c; --ink-950: #111111;',
+  '  --orange-500: #d9541e;',
+  '  --page: var(--cream-100); --surface: var(--cream-200); --text: var(--ink-950);',
+  '  --text-soft: var(--stone-700); --border: var(--cream-300); --control-border: var(--stone-700);',
+  '  --hover: var(--ink-700); --band-edge: var(--ink-950);',
+  '  --accent: var(--orange-500); --tick: var(--stone-500);',
   '  --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem; --space-4: 1rem;',
-  '  --space-6: 1.5rem; --space-8: 2rem; --space-12: 3rem;',
-  '  --text-small: 0.875rem; --text-body: 1rem; --text-balance: 2.25rem; --radius: 0.375rem;',
+  '  --space-6: 1.5rem; --space-8: 2rem; --space-12: 3rem; --space-16: 4rem;',
+  '  --gutter: clamp(1rem, 4vw, 2.5rem); --mark: 0.625rem;',
+  '  --text-small: 0.9375rem; --text-body: 1.0625rem; --text-display: clamp(2.75rem, 1.85rem + 4.5vw, 4rem);',
+  '  --text-long: clamp(1.75rem, 1.4rem + 1.5vw, 2.5rem);',
+  '  --font-code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;',
   '}',
   '@media (prefers-color-scheme: dark) {',
   '  :root {',
-  '    --paper: var(--night-950); --surface: var(--night-900); --ink: var(--night-50);',
-  '    --ink-muted: var(--night-300); --rule: var(--night-700); --control-border: var(--night-400);',
-  '    --accent: var(--night-200); --accent-hover: var(--night-150); --on-accent: var(--night-950);',
-  '    --focus: var(--night-200); --warning: var(--amber-300); --danger: var(--red-300);',
+  '    --page: var(--ink-900); --surface: var(--ink-800); --text: var(--cream-100);',
+  '    --text-soft: var(--cream-400); --border: var(--ink-700); --control-border: var(--cream-400);',
+  // The band is a shade darker than the page: a rule says where it ends.
+  '    --hover: var(--cream-300); --band-edge: var(--ink-700);',
   '  }',
+  '}',
+  '.band {',
+  '  --page: var(--ink-950); --text: var(--cream-100); --text-soft: var(--cream-400);',
+  '  --border: var(--ink-800);',
   '}',
   '*, *::before, *::after { box-sizing: border-box; }',
   'html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }',
   'body {',
-  '  margin: 0; background: var(--paper); color: var(--ink);',
-  '  font: var(--text-body)/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;',
+  '  margin: 0; background: var(--page); color: var(--text);',
+  '  font: var(--text-body)/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;',
   '  -webkit-font-smoothing: antialiased;',
   '}',
-  'main { max-width: 42rem; margin-inline: auto; padding: var(--space-8) var(--space-4) var(--space-12); }',
-  'h1, h2 { margin: 0; font-size: var(--text-body); font-weight: 600; line-height: 1.3; }',
+  '::selection { background: var(--text); color: var(--page); }',
+  '.band {',
+  '  background: var(--page); color: var(--text); padding-block: var(--space-8);',
+  '  border-block-end: 1px solid var(--band-edge);',
+  '}',
+  '.wrap { max-width: 40rem; margin-inline: auto; padding-inline: var(--gutter); }',
+  '.columns { padding-block-end: var(--space-12); }',
+  '.message { padding-block: var(--space-8); }',
+  '.message p + p { margin-block-start: var(--space-4); }',
+  'h1, h2 { margin: 0; font-size: var(--text-body); font-weight: 700; line-height: 1.3; text-wrap: balance; }',
   'h1 { overflow-wrap: anywhere; }',
-  'h2 { margin-block-end: var(--space-3); }',
-  'p { margin: 0; }',
-  'section { margin-block-start: var(--space-12); }',
-  'h1 + section { margin-block-start: var(--space-6); }',
+  'h1 + .node { margin-block-start: var(--space-6); }',
+  'h2 { margin-block-end: var(--space-4); }',
+  'p { margin: 0; text-wrap: pretty; }',
   '.hidden {',
   '  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;',
   '  clip-path: inset(50%); white-space: nowrap; border: 0;',
   '}',
-  '.balance { margin-block-end: var(--space-6); line-height: 1.1; }',
+  // The band: the balance, the gauge under it, then what the node holds.
+  '.node { display: grid; gap: var(--space-8); }',
+  '.reading { min-width: 0; }',
+  '.balance { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--space-3); }',
   '.balance .amount {',
-  '  font-size: var(--text-balance); font-weight: 600; letter-spacing: -0.02em;',
-  '  font-variant-numeric: tabular-nums; overflow-wrap: anywhere;',
+  '  font-size: var(--text-display); font-weight: 700; line-height: 1; letter-spacing: -0.03em;',
+  '  overflow-wrap: anywhere; min-width: 0;',
   '}',
-  '.balance .unit { color: var(--ink-muted); white-space: nowrap; }',
-  '.rows { margin: 0; border-block-end: 1px solid var(--rule); }',
+  '.balance .long { font-size: var(--text-long); }',
+  '.balance .unit { color: var(--text-soft); white-space: nowrap; }',
+  '.gauge {',
+  '  display: flex; justify-content: space-between; align-items: flex-end; height: var(--space-8);',
+  '  margin-block-start: var(--space-6);',
+  '}',
+  '.gauge span { flex: 0 1 0.1875rem; min-width: 1px; height: 40%; background: var(--tick); }',
+  '.gauge .on { height: 100%; background: var(--accent); }',
+  '.scale { margin-block-start: var(--space-2); color: var(--text-soft); font-size: var(--text-small); }',
+  // Label and value on one line, the value under its label when the line is
+  // too short for both; where the list is wide, a column of labels and the
+  // values next to it.
+  '.rows { container: rows / inline-size; margin: 0; border-block-start: 1px solid var(--border); }',
   '.row {',
-  '  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-4);',
-  '  padding-block: var(--space-3); border-block-start: 1px solid var(--rule);',
+  '  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: var(--space-1) var(--space-4);',
+  '  padding-block: var(--space-3);',
   '}',
-  '.row dt { color: var(--ink-muted); }',
-  '.row dd { margin: 0; }',
-  '.row .value { text-align: end; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }',
-  '.row .note { grid-column: 1 / -1; color: var(--ink-muted); font-size: var(--text-small); overflow-wrap: anywhere; }',
-  'code { font: inherit; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }',
-  '.state, .notice { margin-block-end: var(--space-3); }',
-  '.notice {',
-  '  padding: var(--space-3) var(--space-4); border: 1px solid var(--rule); border-radius: var(--radius);',
-  '  background: var(--surface);',
+  '.row + .row { border-block-start: 1px solid var(--border); }',
+  '.row:last-child { padding-block-end: 0; }',
+  '.row dt { color: var(--text-soft); }',
+  '.row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }',
+  '.row .value { flex: 1 1 auto; text-align: end; text-wrap: balance; font-variant-numeric: tabular-nums; }',
+  '.row .note { flex: 1 1 100%; color: var(--text-soft); font-size: var(--text-small); }',
+  '@container rows (min-width: 30rem) {',
+  '  .row { display: grid; grid-template-columns: 12rem minmax(0, 1fr); }',
+  '  .row .value { text-align: start; }',
+  '  .row .note { grid-column: 2; }',
   '}',
-  '.problem { color: var(--warning); }',
-  '.notice.problem { border-inline-start: var(--space-1) solid var(--warning); }',
+  // Under the band: one rule and one title per part.
+  '.panel {',
+  '  container: panel / inline-size; margin-block-start: var(--space-12); padding-block-start: var(--space-3);',
+  '  border-block-start: 1px solid var(--text);',
+  '}',
+  'code { font-family: var(--font-code); font-size: var(--text-small); }',
+  '.state, .notice { margin-block-end: var(--space-4); }',
+  '.state { color: var(--text-soft); }',
+  '#transfer .state { color: var(--text); }',
+  // What needs a look is said in a box with an orange mark; nothing else on
+  // the page has either.
+  '.notice, .error {',
+  '  position: relative; border: 1px solid var(--text);',
+  '  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + var(--mark) + var(--space-3));',
+  '}',
+  '.notice::before, .error::before {',
+  '  content: ""; position: absolute; inset-inline-start: var(--space-4);',
+  '  inset-block-start: calc(var(--space-3) + 0.75em - var(--mark) / 2);',
+  '  width: var(--mark); height: var(--mark); background: var(--accent);',
+  '}',
+  '.node > .notice { margin-block-end: 0; }',
   'form { margin-block-start: var(--space-6); }',
   'label { display: block; margin-block-end: var(--space-2); }',
+  // The field takes the room the button leaves, so the row ends where the
+  // lines above it end.
   '.field { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }',
-  '.input { display: inline-flex; align-items: center; gap: var(--space-2); }',
-  '.suffix { color: var(--ink-muted); }',
+  '.input { flex: 1 1 9rem; max-width: 16rem; display: flex; align-items: center; gap: var(--space-3); }',
+  '.suffix { color: var(--text-soft); }',
   'input[type="text"] {',
-  '  width: 9rem; max-width: 100%; min-height: 2.75rem; padding: var(--space-2) var(--space-3);',
-  '  border: 1px solid var(--control-border); border-radius: var(--radius); background: var(--surface);',
-  '  color: var(--ink); font: inherit; font-variant-numeric: tabular-nums;',
+  '  flex: 1 1 auto; width: 100%; min-width: 0; min-height: 3rem; padding: var(--space-2) var(--space-3);',
+  '  border: 1px solid var(--control-border); border-radius: 0; background: transparent;',
+  '  color: var(--text); font: inherit; font-variant-numeric: tabular-nums;',
   '}',
-  'input[aria-invalid="true"] { border-color: var(--danger); }',
+  'input[aria-invalid="true"] { border: 2px solid var(--accent); }',
   'button {',
-  '  min-height: 2.75rem; padding: var(--space-2) var(--space-4); border: 1px solid transparent;',
-  '  border-radius: var(--radius); background: var(--accent); color: var(--on-accent); font: inherit;',
-  '  font-weight: 600; white-space: nowrap; cursor: pointer;',
+  '  flex: none; min-height: 3rem; padding: var(--space-2) var(--space-6); border: 1px solid transparent;',
+  '  border-radius: 0; background: var(--text); color: var(--page); font: inherit;',
+  '  font-size: var(--text-small); font-weight: 700; white-space: nowrap; cursor: pointer;',
+  '  -webkit-tap-highlight-color: transparent;',
   '}',
-  '@media (hover: hover) { button:hover { background: var(--accent-hover); } }',
-  'button:active { background: var(--accent-hover); }',
-  ':focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }',
-  '.help, .error, .saved { margin-block-start: var(--space-2); font-size: var(--text-small); }',
-  '.help { color: var(--ink-muted); }',
-  '.saved { font-weight: 600; }',
-  '.error { color: var(--danger); }',
-  'table { width: 100%; border-collapse: collapse; border-block-end: 1px solid var(--rule); }',
-  'th, td { padding: var(--space-3) 0; border-block-start: 1px solid var(--rule); text-align: start; vertical-align: top; }',
-  'th { border-block-start: 0; padding-block-start: 0; color: var(--ink-muted); font-size: var(--text-small); font-weight: 400; }',
-  '.when { color: var(--ink-muted); white-space: nowrap; padding-inline-end: var(--space-4); }',
-  '.sat { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-6); }',
-  '.comment { width: 100%; overflow-wrap: anywhere; }',
+  '@media (hover: hover) { button:hover { background: var(--hover); } }',
+  'button:active { background: var(--hover); }',
+  // One ring everywhere, in the colour of the text around it.
+  ':focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }',
+  '.help, .saved { margin-block-start: var(--space-3); font-size: var(--text-small); }',
+  '.error { margin-block-start: var(--space-4); font-size: var(--text-small); }',
+  '.help { color: var(--text-soft); }',
+  '.saved, .error { font-weight: 700; }',
+  'table { width: 100%; border-collapse: collapse; }',
+  'th, td { padding: var(--space-3) 0; border-block-start: 1px solid var(--border); text-align: start; vertical-align: baseline; }',
+  'th { border-block-start: 0; padding-block-start: 0; color: var(--text-soft); font-size: var(--text-small); font-weight: 400; }',
+  '.when { color: var(--text-soft); font-size: var(--text-small); white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-4); }',
+  '.sat { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-4); }',
+  // A comment written from right to left keeps its own direction, and
+  // starts on the same edge as the others.
+  '.comment { width: 100%; overflow-wrap: anywhere; text-align: match-parent; }',
   'pre {',
-  '  margin: var(--space-3) 0 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--rule);',
-  '  border-radius: var(--radius); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere;',
+  '  margin: var(--space-3) 0 0; padding: var(--space-3) var(--space-4); background: var(--surface);',
+  '  white-space: pre-wrap; overflow-wrap: anywhere;',
   '}',
   'pre + .rows { margin-block-start: var(--space-6); }',
-  'a { color: inherit; text-underline-offset: 0.15em; }',
-  'footer { margin-block-start: var(--space-12); color: var(--ink-muted); font-size: var(--text-small); }',
+  'a { color: inherit; text-decoration-thickness: from-font; text-underline-offset: 0.15em; }',
+  'footer { margin-block-start: var(--space-12); color: var(--text-soft); font-size: var(--text-small); }',
   ':target { scroll-margin-block-start: var(--space-4); }',
-  // On a narrow screen, and wherever enlarged text leaves the table as
-  // little room (the second rule measures in the size of the text).
+  // The donations on a narrow screen, and wherever enlarged text leaves the
+  // table as little room (the second rule measures in the size of the text).
   '@media (max-width: 34rem) {',
   ...NARROW_TABLE,
   '}',
-  'section { container-type: inline-size; }',
-  '@container (max-width: 32rem) {',
+  '@container panel (max-width: 32rem) {',
   ...NARROW_TABLE,
+  '}',
+  // A wide screen, on two columns: the balance beside what the node holds,
+  // then the transfer and the seed beside the donations.
+  '@media (min-width: 60em) {',
+  '  .wrap { max-width: 70rem; }',
+  '  .band { padding-block: var(--space-12); }',
+  '  .node, .columns { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: var(--space-16); }',
+  '  .node { row-gap: var(--space-6); align-items: start; }',
+  '  .node > .notice { grid-column: 1 / -1; }',
+  '  .columns { grid-template-rows: auto 1fr; row-gap: 0; align-items: start; }',
+  '  .list { grid-column: 2; grid-row: 1 / span 2; }',
+  '  .aside { grid-column: 1; grid-row: 2; }',
+  '  footer { grid-column: 1 / -1; }',
+  '}',
+  // The button gives way under the finger. Its colours change at once: a
+  // transition on them would also run when the page loads, from the grey of
+  // the browser.
+  '@media (prefers-reduced-motion: no-preference) {',
+  '  button { transition: transform 160ms ease; }',
+  '  button:active { transform: scale(0.97); }',
+  '}',
+  // Colours forced by the system: the ticks and the mark keep one each.
+  '@media (forced-colors: active) {',
+  '  .gauge span { forced-color-adjust: none; background: GrayText; }',
+  '  .gauge .on, .notice::before, .error::before { forced-color-adjust: none; background: Highlight; }',
   '}',
   '',
 ].join('\n');

@@ -240,6 +240,81 @@ test('an offer of the node itself in the file is said, with where to put the rig
   assert.match(textOf((await world.get('/')).text), /Sends to lno1qgsqvg\.\.\.7xyfzr /);
 });
 
+test('the gauge draws how far the balance is from the threshold, while the transfer is on', async () => {
+  const world = await setup({ files: { status: sweepStatus(NOW) } });
+  // The ticks drawn, how many of them are reached, and the line under them.
+  const gaugeOf = async () => {
+    const page = (await world.get('/')).text;
+    const gauge = /<div class="gauge" aria-hidden="true">((?:<span(?: class="on")?><\/span>)*)<\/div><p class="scale">([^<]*)<\/p>/.exec(page);
+    if (gauge === null) {
+      assert.doesNotMatch(page, /class="gauge"|class="scale"/);
+      return null;
+    }
+    // The reached ticks come first, in one run.
+    assert.match(gauge[1], /^(<span class="on"><\/span>)*(<span><\/span>)*$/);
+    return {
+      ticks: gauge[1].split('</span>').length - 1,
+      reached: gauge[1].split('<span class="on">').length - 1,
+      caption: gauge[2],
+    };
+  };
+  const next = 'Next transfer at 1,000 sat';
+  for (const [balanceSat, reached, caption] of [
+    [0, 0, next],
+    [5, 0, next],
+    [640, 32, next],
+    // Never full before the threshold is reached.
+    [999, 49, next],
+    [1000, 50, 'Threshold of 1,000 sat reached'],
+    [12_345, 50, 'Threshold of 1,000 sat reached'],
+  ]) {
+    world.fake.state.balanceSat = balanceSat;
+    assert.deepEqual(await gaugeOf(), { ticks: 50, reached, caption }, balanceSat + ' sat');
+  }
+
+  // Against the threshold the transfer uses, not the one just saved.
+  world.fake.state.balanceSat = 1250;
+  world.files.settings = '{"thresholdSat":5000}\n';
+  world.files.status = sweepStatus(NOW, { thresholdSat: 2500 });
+  assert.deepEqual(await gaugeOf(), { ticks: 50, reached: 25, caption: 'Next transfer at 2,500 sat' });
+  // A report that names none: the one of the page.
+  world.files.status = sweepStatus(NOW, { thresholdSat: null });
+  assert.deepEqual(await gaugeOf(), { ticks: 50, reached: 12, caption: 'Next transfer at 5,000 sat' });
+  world.files.settings = undefined;
+
+  // Drawn while the transfer is on, whatever it is doing.
+  for (const state of ['below-threshold', 'sent', 'no-channel', 'starting', 'sending', 'payment-pending']) {
+    world.files.status = sweepStatus(NOW, { state });
+    assert.equal((await gaugeOf())?.ticks, 50, state);
+  }
+  // Not drawn when the balance is not on its way anywhere, or not known.
+  for (const state of ['no-offer', 'invalid-offer', 'own-offer', 'no-password', 'wrong-chain', 'phoenixd-unreachable', 'retry-later', 'failed', 'something-new']) {
+    world.files.status = sweepStatus(NOW, { state });
+    assert.equal(await gaugeOf(), null, state);
+  }
+  world.files.status = sweepStatus(NOW - 10 * MINUTE);
+  assert.equal(await gaugeOf(), null, 'a report that stopped coming');
+  world.files.status = undefined;
+  assert.equal(await gaugeOf(), null, 'no report');
+
+  const down = await setup({ env: { PHOENIXD_URL: 'http://127.0.0.1:9' }, files: { status: sweepStatus(NOW) } });
+  assert.doesNotMatch((await down.get('/')).text, /class="gauge"|class="scale"/);
+});
+
+test('a balance of nine digits or more is set smaller, and no other', async () => {
+  const world = await setup();
+  for (const [balanceSat, amount] of [
+    [0, '<span class="amount">0 sat</span>'],
+    [99_999_999, '<span class="amount">99,999,999 sat</span>'],
+    [100_000_000, '<span class="amount long">100,000,000 sat</span>'],
+    [2_100_000_000_000_000, '<span class="amount long">2,100,000,000,000,000 sat</span>'],
+  ]) {
+    world.fake.state.balanceSat = balanceSat;
+    const page = (await world.get('/')).text;
+    assert.ok(page.includes(amount + ' <span class="unit">spendable</span>'), balanceSat + ' sat');
+  }
+});
+
 // --- hostile text -----------------------------------------------------------
 
 const HOSTILE = [

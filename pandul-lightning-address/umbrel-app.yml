@@ -10,7 +10,7 @@ description: >-
 
   Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: >-
-  Updates phoenixd, the Lightning node of the app, from 0.9.3 to 0.9.5. The seed, the settings and the donations are kept, and nothing else changes.
+  Updates phoenixd, the Lightning node of the app, from 0.9.3 to 0.9.5, and Node.js from 26.14.0 to 26.15.1. The seed, the settings and the donations are kept, and nothing else changes.
 
 developer: Pandul
 website: https://pandul.fr

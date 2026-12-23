@@ -53,6 +53,29 @@ test('every image is pinned by digest', { skip }, () => {
   }
 });
 
+// The oldest release of each program the app may ship. An image moves forward
+// from there, never back.
+const OLDEST = {
+  'acinq/phoenixd': [0, 9, 5],
+  node: [26, 15, 1],
+};
+
+test('no image is older than the oldest release the app may ship', { skip }, () => {
+  const older = (version, floor) => {
+    const index = floor.findIndex((part, position) => version[position] !== part);
+    return index !== -1 && !(version[index] > floor[index]);
+  };
+  assert.ok(older([26, 14, 9], [26, 15, 0]) && !older([26, 15, 0], [26, 15, 0]) && !older([27, 0, 0], [26, 15, 0]));
+  for (const [program, floor] of Object.entries(OLDEST)) {
+    const users = Object.entries(services).filter(([, service]) => service.image.startsWith(program + ':'));
+    assert.ok(users.length > 0, 'no container runs ' + program);
+    for (const [name, service] of users) {
+      const version = /:([\d.]+)/.exec(service.image)[1].split('.').map(Number);
+      assert.ok(!older(version, floor), name + ' runs ' + program + ' ' + version.join('.') + ', older than ' + floor.join('.'));
+    }
+  }
+});
+
 test('no container is privileged, on the host network or publishes a port', { skip }, () => {
   for (const [name, service] of Object.entries(services)) {
     assert.equal(service.privileged, undefined, name);

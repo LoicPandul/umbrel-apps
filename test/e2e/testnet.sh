@@ -34,7 +34,7 @@ export E2E_DIR="${REPO}/test/e2e"
 export E2E_TEST_DIR="${REPO}/test"
 export E2E_PORT="${E2E_PORT:-18080}"
 WORK="${1:-$(mktemp -d)}"
-NODE_IMAGE="node:26.14.0-alpine3.24@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f"
+NODE_IMAGE="node:26.15.1-alpine3.24@sha256:dd6f241b9c59c6b93629e3b597f4581a834bce342b9834a68cd6cb264abe113f"
 
 APP_SEED="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 export APP_SEED

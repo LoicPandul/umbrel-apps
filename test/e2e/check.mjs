@@ -416,6 +416,18 @@ for (const [event, reason] of [
 assert.equal(zapsListed().length, 1, 'a refused zap request created an invoice');
 step('a forged signature, another amount and another kind of event are refused; no invoice created');
 
+// The same zap, still signed and valid, with one more field: taken as long as
+// it stays shallow, refused unread once it nests deeper than any event does.
+const withField = (depth) => ({ ...zap, extra: JSON.parse('['.repeat(depth) + ']'.repeat(depth)) });
+const tooDeep = await askCallback(withField(20));
+assert.equal(tooDeep.status, 400);
+assert.match(tooDeep.body.reason, /not valid JSON/);
+assert.equal(zapsListed().length, 1, 'a zap request nested too deep created an invoice');
+const shallow = await askCallback(withField(2));
+assert.equal(shallow.status, 200, JSON.stringify(shallow.body));
+assert.equal(zapsListed().length, 2);
+step('a zap request nested 21 deep is refused and creates no invoice; the same one, nested 3 deep, gets its own');
+
 // 17. What the server asks phoenixd once an invoice is out, with the limited
 // password: whether it was paid. Only that is printed, never the answer.
 const ask =

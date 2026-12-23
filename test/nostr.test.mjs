@@ -24,7 +24,9 @@ import {
   ZapTracker,
   buildZapReceipt,
   loadNostrKey,
+  nestsDeeperThan,
   nostrEventId,
+  parseOutsideJson,
   parseZapRequest,
   publishToRelay,
   readZapRequest,
@@ -236,6 +238,66 @@ test('a forged signature is caught by the signature check alone', () => {
 test('a zap request too long to be one is refused before it is parsed', () => {
   assert.throws(() => parseZapRequest('['.repeat(5000), OPTIONS), /too long/);
   refused(zapRequest({ content: 'a'.repeat(4096) }), /too long/);
+});
+
+// --- nesting -------------------------------------------------------------------
+
+const nested = (depth, inside = '') => '['.repeat(depth) + inside + ']'.repeat(depth);
+
+test('nesting is counted, not the brackets', () => {
+  assert.equal(nestsDeeperThan('', 0), false);
+  assert.equal(nestsDeeperThan('[]', 0), true);
+  assert.equal(nestsDeeperThan(nested(8), 8), false);
+  assert.equal(nestsDeeperThan(nested(9), 8), true);
+  assert.equal(nestsDeeperThan('{"a":'.repeat(9) + '1' + '}'.repeat(9), 8), true);
+  assert.equal(nestsDeeperThan('[{"a":['.repeat(3) + ']}]'.repeat(3), 8), true);
+  // Side by side is not deep.
+  assert.equal(nestsDeeperThan('[' + '[],{},'.repeat(500) + '[]]', 2), false);
+  // Never closed, or closed by the wrong bracket: as deep.
+  assert.equal(nestsDeeperThan('['.repeat(9), 8), true);
+  assert.equal(nestsDeeperThan('[{'.repeat(5), 8), true);
+});
+
+test('the brackets of a string do not count, whatever is escaped in it', () => {
+  const open = '[{'.repeat(50);
+  for (const text of [open, '"' + open, '\\' + open, '\\"' + open + '\\\\', open + '"\\"' + open]) {
+    const json = JSON.stringify([text, { [text]: text }]);
+    assert.equal(nestsDeeperThan(json, 2), false, json);
+    assert.deepEqual(parseOutsideJson(json), JSON.parse(json));
+  }
+  // The string is over: what follows counts again.
+  assert.equal(nestsDeeperThan('["\\\\",' + nested(8) + ']', 8), true);
+  assert.equal(nestsDeeperThan('["\\"",' + nested(8) + ']', 8), true);
+  assert.equal(nestsDeeperThan('["\\"' + nested(8) + '"]', 8), false);
+});
+
+test('text nested too deep is refused before it is parsed', () => {
+  assert.deepEqual(parseOutsideJson(nested(8)), JSON.parse(nested(8)));
+  const real = JSON.parse;
+  let parsed = 0;
+  JSON.parse = (...args) => {
+    parsed += 1;
+    return real(...args);
+  };
+  try {
+    for (const text of [nested(9), nested(1000), '{"tags":' + nested(8) + '}', '{"tags":' + '['.repeat(8)]) {
+      assert.throws(() => parseOutsideJson(text), SyntaxError);
+      assert.throws(() => parseZapRequest(text, OPTIONS), /not valid JSON/);
+    }
+  } finally {
+    JSON.parse = real;
+  }
+  assert.equal(parsed, 0);
+});
+
+test('a real zap request is far from the limit, even with unknown fields and brackets in its message', () => {
+  const raw = JSON.stringify(zapRequest({ content: '[{'.repeat(200) + '"', extraTags: [['client', '{"a":[[[[[[[[[[']] }));
+  assert.equal(nestsDeeperThan(raw, 3), false);
+  assert.equal(parseZapRequest(raw, OPTIONS).content.length, 401);
+  // A field that is no part of an event is ignored, up to the limit.
+  const extra = (depth) => parse(zapRequest({ change: (event) => (event.extra = JSON.parse(nested(depth))) }));
+  assert.equal(extra(7).recipient, RECIPIENT);
+  assert.throws(() => extra(8), /not valid JSON/);
 });
 
 // --- the query parameter -------------------------------------------------------
@@ -471,6 +533,13 @@ test('a relay that refuses, babbles, stays silent or is not there counts as a fa
 
   const garbled = await startRelay({ answer: () => ['not json'] });
   assert.equal(await publish(garbled.url, sampleReceipt()), false);
+
+  // The answer would do, but for how deep it nests.
+  const deep = (depth) => (event) => ['["OK","' + event.id + '",true,"",' + nested(depth) + ']'];
+  const deepest = await startRelay({ answer: deep(7) });
+  assert.equal(await publish(deepest.url, sampleReceipt()), true);
+  const tooDeep = await startRelay({ answer: deep(8) });
+  assert.equal(await publish(tooDeep.url, sampleReceipt()), false);
 
   const oversized = await startRelay({ answer: (event) => [['OK', event.id, true, 'x'.repeat(5000)]] });
   assert.equal(await publish(oversized.url, sampleReceipt()), false);

@@ -926,6 +926,37 @@ const MAX_ZAP_REQUEST_LENGTH = 4096;
 const MAX_ZAP_TAGS = 64;
 const MAX_RELAYS = 8;
 
+// A zap request nests three deep, {"tags":[["p","…"]]}, and the answer of a
+// relay one. The rest is room for fields this server does not know.
+const MAX_JSON_DEPTH = 8;
+
+// Whether `text` opens more than `limit` objects and arrays inside one
+// another. One pass, no parsing: brackets within a string do not count, and
+// on text that is not JSON the count holds up to where a parser would stop.
+export function nestsDeeperThan(text, limit) {
+  let depth = 0;
+  let inString = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (inString) {
+      if (character === '\\') index += 1;
+      else if (character === '"') inString = false;
+    } else if (character === '"') inString = true;
+    else if (character === '{' || character === '[') {
+      depth += 1;
+      if (depth > limit) return true;
+    } else if (character === '}' || character === ']') depth -= 1;
+  }
+  return false;
+}
+
+// JSON.parse for text written by a stranger. Nothing this server reads needs
+// deep nesting, so the parser is never given any.
+export function parseOutsideJson(text) {
+  if (nestsDeeperThan(text, MAX_JSON_DEPTH)) throw new SyntaxError('JSON nested too deep');
+  return JSON.parse(text);
+}
+
 // NIP-01: the id of an event is the hash of this serialisation.
 export function nostrEventId({ pubkey, created_at: createdAt, kind, tags, content }) {
   return sha256Hex(JSON.stringify([0, pubkey, createdAt, kind, tags, content]));
@@ -975,7 +1006,7 @@ export function parseZapRequest(raw, { amountMsat, nostrPubkey }) {
   if (raw.length > MAX_ZAP_REQUEST_LENGTH) throw new LnurlError('the zap request is too long');
   let event;
   try {
-    event = JSON.parse(raw);
+    event = parseOutsideJson(raw);
   } catch {
     throw new LnurlError('the zap request is not valid JSON');
   }
@@ -1500,7 +1531,7 @@ async function converse(url, event, { proxy, conversation }) {
       // answer about an event is none of these.
       if (frame.opcode !== OPCODE_TEXT || !frame.final) break;
       messages += 1;
-      const answer = JSON.parse(frame.payload.toString('utf8'));
+      const answer = parseOutsideJson(frame.payload.toString('utf8'));
       // A relay may greet or ask for authentication first: wait for the
       // answer about this event, but not for long.
       if (Array.isArray(answer) && answer[0] === 'OK' && answer[1] === event.id) {

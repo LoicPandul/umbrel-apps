@@ -436,6 +436,7 @@ test('an invalid zap request is refused and never reaches phoenixd', async () =>
     ['&nostr=%7B%7D', /kind 9734/],
     ['&nostr=%E0%A4%A', /not URI-encoded/],
     ['&nostr=', /not valid JSON/],
+    ['&nostr=' + encodeURIComponent('{"tags":' + '['.repeat(20) + ']'.repeat(20) + '}'), /not valid JSON/],
   ]) {
     const response = await get(base + '/lnurlp/sats/callback?amount=21000' + query);
     assert.equal(response.status, 400, query);

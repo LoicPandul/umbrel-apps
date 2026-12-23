@@ -598,6 +598,18 @@ export const ICONS = Object.fromEntries(
   ]),
 );
 
+// The sign of the app: a gift, tied with the bolt that stands for donations.
+function signIn(colour) {
+  return (
+    '<path fill="none" stroke="' + colour + '" stroke-width="17" stroke-linejoin="round" d="M128 88C100 88 72 80 72 58' +
+    'c0-24 34-28 45-8 6 11 11 25 11 38zM128 88c28 0 56-8 56-30 0-24-34-28-45-8-6 11-11 25-11 38z"/>' +
+    '<path fill="' + colour + '" fill-rule="evenodd" d="M50 86h156a10 10 0 0 1 10 10v24a10 10 0 0 1-10 10h-4v82' +
+    'a14 14 0 0 1-14 14H68a14 14 0 0 1-14-14v-82h-4a10 10 0 0 1-10-10V96a10 10 0 0 1 10-10z' +
+    'M134.7 97 81.3 167h40l-6.6 50 60-73.3h-43.4z"/>'
+  );
+}
+export const SIGN = '<svg class="sign" viewBox="40 28 176 200" aria-hidden="true">' + signIn('currentColor') + '</svg>';
+
 const hidden = (text) => '<span class="hidden">' + text + '</span>';
 
 const sumOf = (donations) => donations.reduce((sum, donation) => sum + donation.amountSat, 0);
@@ -1196,7 +1208,7 @@ function headHtml(title) {
 
 function topHtml(identifier, state) {
   return (
-    '<header class="top"><h1 translate="no">' + escapeHtml(identifier) + '</h1>' +
+    '<header class="top"><h1 translate="no">' + SIGN + '<span>' + escapeHtml(identifier) + '</span></h1>' +
     (state === null
       ? ''
       : '<a class="state' + (state.problem ? ' problem' : state.waiting ? ' waiting' : '') + '" href="' + state.href +
@@ -1282,9 +1294,10 @@ function renderMessage(title, text) {
   );
 }
 
+// The icon of the app, icon.svg, with the round corners umbrelOS gives it.
 const ICON =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#ffd11b"/>' +
-  '<path d="M5 10h6v12H5zM13 10h3v12h-3zM18 10h9v12h-9z" fill="#1e1604"/></svg>';
+  '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">' +
+  '<rect width="256" height="256" rx="60" fill="#ffd11b"/>' + signIn('#1e1604') + '</svg>\n';
 
 // ---------------------------------------------------------------------------
 // The stylesheet.
@@ -1405,7 +1418,8 @@ export const STYLE = [
   '  display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s1); background: var(--region); color: var(--on-region);',
   '  padding: calc(var(--s3) + env(safe-area-inset-top)) calc(var(--gutter) - var(--s3)) 0 var(--gutter);',
   '}',
-  '.top h1 { flex: 1 1 7.25em; min-width: 0; font-size: var(--body); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }',
+  '.top h1 { flex: 1 1 7.25em; min-width: 0; display: flex; align-items: center; gap: var(--s2); font-size: var(--body); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }',
+  '.sign { flex: none; height: 1.5rem; }',
   '.state {',
   '  flex: none; display: inline-flex; align-items: center; gap: var(--s2); min-height: 2.75rem; padding: 0 var(--s3);',
   '  border-radius: var(--round); font-weight: 600; font-size: var(--body); text-decoration: none;',
@@ -1589,6 +1603,10 @@ export const STYLE = [
   '@media (max-width: 62.49em), (max-height: 35.99em) {', ...FLOATING, '}',
   '@media (max-height: 26em) {', ...LOW, '}',
   '}',
+
+  // Beside more than "Ready", on a phone and in a narrow panel, the address needs
+  // the room of the sign.
+  '@media (max-width: 30em), (min-width: 62.5em) and (max-width: 84.99em) { .top:has(.problem, .waiting) .sign { display: none; } }',
 
   // The narrowest phones: the state keeps its word and leaves the address whole.
   '@media (max-width: 24em) { .refresh { animation-name: aged-drawing; } .refresh span { animation: none; } }',

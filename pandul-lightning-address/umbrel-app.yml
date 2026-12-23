@@ -10,7 +10,7 @@ description: >-
 
   Back up the 12-word seed of the node right after the first start, and never run two nodes with the same seed.
 releaseNotes: >-
-  The page of the app is new, on phones and computers, light and dark. It opens on what came in since your last visit, and draws the balance as the donations it is made of. The transfers to your wallet are now listed with their fee.
+  The page of the app is new, on phones and computers, light and dark. It opens on what came in since your last visit, and draws the balance as the donations it is made of. The transfers to your wallet are now listed with their fee. The app has an icon of its own.
 
 
   Updates Tor, which publishes the zap receipts, to 0.4.9.14. The seed, the threshold, the offer and the donations are kept.
@@ -22,7 +22,7 @@ repo: https://github.com/LoicPandul/umbrel-apps
 support: https://github.com/LoicPandul/umbrel-apps/issues
 
 port: 4753
-icon: https://pandul.fr/assets/img/logo.svg
+icon: https://raw.githubusercontent.com/LoicPandul/umbrel-apps/main/pandul-lightning-address/icon.svg
 gallery: []
 path: ""
 

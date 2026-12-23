@@ -714,7 +714,7 @@ test('the page holds no script, no inline style and no handler', async () => {
   ];
   for (const page of pages) {
     // The only drawings are the ones of the source, word for word.
-    const drawn = Object.values(dashboard.ICONS).reduce((text, icon) => text.replaceAll(icon, ''), page);
+    const drawn = [...Object.values(dashboard.ICONS), dashboard.SIGN].reduce((text, icon) => text.replaceAll(icon, ''), page);
     assert.doesNotMatch(drawn, /<script|javascript:|<iframe|<object|<embed|<img|<svg|<path/i);
     for (const tag of tagsOf(page)) {
       assert.doesNotMatch(tag, /\son[a-z]+\s*=|\sstyle\s*=|\ssrcdoc\s*=/i, tag);
@@ -729,8 +729,18 @@ test('the page holds no script, no inline style and no handler', async () => {
   for (const icon of Object.values(dashboard.ICONS)) {
     assert.match(icon, /^<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="[MmLlHhVvAaZz0-9 .-]+"\/><\/svg>$/);
   }
-  assert.equal((await world.get('/icon.svg')).headers['content-type'], 'image/svg+xml');
-  assert.doesNotMatch((await world.get('/icon.svg')).text, /<script|href|on[a-z]+=/i);
+  assert.match(
+    dashboard.SIGN,
+    /^<svg class="sign" viewBox="40 28 176 200" aria-hidden="true">(<path (fill|stroke|stroke-width|stroke-linejoin|fill-rule|d)="[A-Za-z0-9 .-]+"( (fill|stroke|stroke-width|stroke-linejoin|fill-rule|d)="[A-Za-z0-9 .-]+")*\/>){2}<\/svg>$/,
+  );
+  const served = await world.get('/icon.svg');
+  assert.equal(served.headers['content-type'], 'image/svg+xml');
+  assert.doesNotMatch(served.text, /<script|href|on[a-z]+=/i);
+  // The icon of the manifest, a full square that umbrelOS rounds itself, is
+  // the same drawing, and so is the sign beside the address.
+  assert.equal(served.text.replace(' rx="60"', ''), readFileSync(new URL('../pandul-lightning-address/icon.svg', import.meta.url), 'utf8'));
+  const sign = /<h1 translate="no"><svg class="sign"[^>]* aria-hidden="true">(.*?)<\/svg><span>sats@pandul\.fr<\/span><\/h1>/.exec((await world.get('/')).text)[1];
+  assert.ok(served.text.includes(sign.replaceAll('currentColor', '#1e1604')));
 });
 
 test('the font is the published one, from the page itself, and the one answer a browser keeps', async () => {

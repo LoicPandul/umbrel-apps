@@ -611,7 +611,7 @@ assert.equal(dashboardEnvironment.ALLOWED_PEER, networksOf(dashboardInspect)[pag
 const pageUrl = 'http://' + pageAddress + ':' + dashboardEnvironment.PORT;
 const page = request('host', pageUrl + '/');
 assert.equal(page.status, 200, JSON.stringify(page).slice(0, 300));
-assert.match(page.text, /<h1 translate="no">sats@pandul\.fr<\/h1>/);
+assert.match(page.text, /<h1 translate="no"><svg class="sign"[^>]*>.*?<\/svg><span>sats@pandul\.fr<\/span><\/h1>/);
 assert.match(page.text, /<span class="amount">0 sat<\/span> <span class="unit">in the node<\/span>/);
 assert.match(page.text, /Nothing sent yet/);
 assert.match(page.text, /phoenixd [0-9.]+[^<]* on testnet3/);

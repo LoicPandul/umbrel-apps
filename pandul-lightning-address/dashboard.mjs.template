@@ -1684,7 +1684,6 @@ const SECURITY_HEADERS = {
   // Not "no-referrer": with it a browser posts the form with "Origin: null",
   // and the page could not tell its own form from a forged one.
   'referrer-policy': 'same-origin',
-  'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'cache-control': 'no-store',
 };
@@ -1912,6 +1911,12 @@ export function createHandler({
     const startedAt = clock();
     // Neither the URL, the headers nor what the page shows reaches the log.
     const entry = { route: 'other', method: request.method };
+    // A browser applies this one at a trustworthy address alone (https, an
+    // onion address, localhost) and writes an error in its console anywhere
+    // else. It sends sec-fetch-* to the former only, which tells them apart.
+    if (request.headers['sec-fetch-mode'] !== undefined) {
+      response.setHeader('cross-origin-opener-policy', 'same-origin');
+    }
     try {
       entry.status = await route(request, response, entry);
     } catch (error) {

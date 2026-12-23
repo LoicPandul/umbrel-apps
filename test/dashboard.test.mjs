@@ -701,6 +701,14 @@ test('the font is the published one, from the page itself, and the one answer a 
   assert.ok(source.includes('SHA-256 ' + digest));
 });
 
+test('the opener policy goes where a browser applies it, and nowhere else', async () => {
+  const world = await setup();
+  const opener = async (headers) => (await world.request('GET', '/', { headers })).headers['cross-origin-opener-policy'];
+  assert.equal(await opener({ 'sec-fetch-mode': 'navigate' }), 'same-origin');
+  // On plain http it would only write an error in the console.
+  assert.equal(await opener({}), undefined);
+});
+
 test('every answer forbids scripts, framing and outside content', async () => {
   const world = await setup();
   const answers = [

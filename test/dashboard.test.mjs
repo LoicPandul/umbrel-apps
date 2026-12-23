@@ -176,11 +176,11 @@ test('the page shows the balance, the fee credit, the channel and the transfer',
 
   assert.match(text, /sats@pandul\.fr/);
   assert.match(text, /12,345 sat in the node/);
-  assert.match(text, /Fee credit 1,200 sat Held by ACINQ to pay for the next channel\. It cannot be withdrawn\./);
+  assert.match(text, /Fee credit 1,200 sat Set aside by ACINQ, which opens the channels, to pay for the next one\. It cannot be withdrawn\./);
   assert.match(text, /1,950,000 sat can still come in/);
-  assert.match(text, /Channel Open/);
+  assert.match(text, /The channel is open: donations can come in\. 12,345 sat in the node less than 1% full /);
   assert.match(text, /The balance is sent once it reaches 1,000 sat\./);
-  assert.match(text, /Sends to lno1qgsqvg\.\.\.7xyfzr /);
+  assert.match(text, /Sends to lno1qgsqvg\.\.\.7xyfzr The offer of your wallet, a payment address it can reuse\. Only its two ends are shown\. /);
   assert.match(text, /20,873 sat sent in 30 days/);
   assert.match(text, /20,873 sat sent to your wallet, fee 87 sat 2 h ago/);
   assert.match(text, /2,100 sat Thanks for the tutorials! 2 days ago/);
@@ -191,7 +191,7 @@ test('the page shows the balance, the fee credit, the channel and the transfer',
   assert.match(page.text, /<input id="threshold" name="thresholdSat"[^>]* value="1000"/);
   assert.match(text, /Between 500 and 5,000,000 sat\. Each transfer costs 4 sat plus 0\.4%\./);
   // Where the seed is read, never the seed.
-  assert.match(text, /This page never shows the 12 words of the node\./);
+  assert.match(text, /The seed is the 12 words that bring back the node and its sats\. This page never shows them\./);
   assert.match(text, /cat \/phoenix\/\.phoenix\/seed\.dat/);
 });
 
@@ -216,7 +216,7 @@ test('the page says what is missing instead of showing nothing', async () => {
   const empty = await setup({ phoenixd: { channels: [], balanceSat: 0, feeCreditSat: 800 } });
   const text = textOf((await empty.get('/')).text);
   assert.match(text, /800 sat held as fee credit until the first channel opens/);
-  assert.match(text, /No channel yet Donations add to the fee credit until it covers the cost of the first channel\./);
+  assert.match(text, /No channel yet A channel is what donations come in through\. The first ones pay for opening it\./);
   assert.match(text, /No donations yet The first one shows up here, with its message\./);
   assert.match(text, /The transfer service has not reported yet\./);
   assert.doesNotMatch(text, /Last transfers/);
@@ -290,10 +290,10 @@ test('an offer of the node itself in the file is said, with where to put the rig
   const text = textOf(page);
   assert.match(page, /<p class="note">The offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\.<\/p>/);
   // Where the offer of the wallet goes, as when the file is missing.
-  assert.match(text, /write the BOLT12 offer of your wallet \(it starts with lno1\) to this file:/);
+  assert.match(text, /write the BOLT12 offer of your wallet to the file below\. An offer is a payment address your wallet can reuse, and starts with lno1\./);
   // The two ends of the offer of the file are there to tell it from the one
   // of the wallet, and not as a destination.
-  assert.match(text, /Offer in the file lno1qgsqvg\.\.\.7xyfzr /);
+  assert.match(text, /Offer in the file lno1qgsqvg\.\.\.7xyfzr Only its two ends are shown\. /);
   assert.doesNotMatch(text, /Sends to/);
 
   // While it sends, the same two ends name the destination.
@@ -303,41 +303,47 @@ test('an offer of the node itself in the file is said, with where to put the rig
 
 test('the strip draws how far the balance is from the threshold, while the transfer is on', async () => {
   const world = await setup({ files: { status: sweepStatus(NOW) } });
-  // How much of the strip is filled and left, in hundredths, and the line under it.
+  // How much of the strip is filled and left, in hundredths, what the empty
+  // block says, and the line under the strip.
   const stripOf = async () => {
     const page = (await world.get('/')).text;
-    const strip = /<div class="strip" aria-hidden="true">((?:<span class="(?:part|rest) [^"]*">(?:<b>[^<]*<\/b>)?<\/span>)*)<\/div><p class="level">.*?<\/p>/.exec(page.split('<section id="transfer"')[0]);
+    const strip = /<div class="strip n[1-6]" aria-hidden="true">((?:<span class="(?:part|rest) [^"]*">(?:<b>[^<]*<\/b>)?<\/span>)*)<\/div><p class="level">.*?<\/p>/.exec(page.split('<section id="transfer"')[0]);
     if (strip === null) {
-      assert.doesNotMatch(page.split('<section id="transfer"')[0], /class="strip"|class="next"/);
+      assert.doesNotMatch(page.split('<section id="transfer"')[0], /class="strip |class="next"/);
       return null;
     }
-    const width = (kind) => [...strip[1].matchAll(new RegExp('"' + kind + ' w([0-9]+)', 'g'))].reduce((sum, match) => sum + Number(match[1]), 0);
-    // What is left comes last.
-    assert.match(strip[1], /^(<span class="part [^>]*>(<b>[^<]*<\/b>)?<\/span>)*(<span class="rest [^>]*><\/span>)?$/);
-    return { filled: width('part'), left: width('rest'), next: /<span class="next">([^<]*)<\/span>/.exec(strip[0])[1] };
+    const width = (kind) => [...strip[1].matchAll(new RegExp('"' + kind + '[a-z0-9 ]* w([0-9]+)', 'g'))].reduce((sum, match) => sum + Number(match[1]), 0);
+    // Every block says its number, and what is left comes last.
+    assert.match(strip[1], /^(<span class="part [^>]*><b>[^<]+<\/b><\/span>)*(<span class="rest [^>]*><b>[^<]+<\/b><\/span>)?$/);
+    return {
+      filled: width('part'),
+      left: width('rest'),
+      toGo: /<span class="rest [^>]*><b>([^<]*)</.exec(strip[1])?.[1] ?? null,
+      next: /<span class="next">([^<]*)<\/span>/.exec(strip[0])[1],
+    };
   };
   const next = 'next transfer at 1,000 sat';
-  for (const [balanceSat, filled, left, caption] of [
-    [0, 0, 100, next],
-    [5, 1, 100, next],
-    [640, 64, 36, next],
+  for (const [balanceSat, filled, left, toGo, caption] of [
+    [0, 0, 100, '1,000 to go', next],
+    [5, 1, 100, '995 to go', next],
+    [640, 64, 36, '360 to go', next],
     // Never full before the threshold is reached.
-    [999, 100, 1, next],
-    [1000, 100, 0, 'threshold of 1,000 sat reached'],
-    [12_345, 100, 0, 'threshold of 1,000 sat reached'],
+    [999, 100, 1, '1 to go', next],
+    [1000, 100, 0, null, 'threshold of 1,000 sat reached'],
+    [12_345, 100, 0, null, 'threshold of 1,000 sat reached'],
   ]) {
     world.fake.state.balanceSat = balanceSat;
-    assert.deepEqual(await stripOf(), { filled, left, next: caption }, balanceSat + ' sat');
+    assert.deepEqual(await stripOf(), { filled, left, toGo, next: caption }, balanceSat + ' sat');
   }
 
   // Against the threshold the transfer uses, not the one just saved.
   world.fake.state.balanceSat = 1250;
   world.files.settings = '{"thresholdSat":5000}\n';
   world.files.status = sweepStatus(NOW, { thresholdSat: 2500 });
-  assert.deepEqual(await stripOf(), { filled: 50, left: 50, next: 'next transfer at 2,500 sat' });
+  assert.deepEqual(await stripOf(), { filled: 50, left: 50, toGo: '1,250 to go', next: 'next transfer at 2,500 sat' });
   // A report that names none: the one of the page.
   world.files.status = sweepStatus(NOW, { thresholdSat: null });
-  assert.deepEqual(await stripOf(), { filled: 25, left: 75, next: 'next transfer at 5,000 sat' });
+  assert.deepEqual(await stripOf(), { filled: 25, left: 75, toGo: '3,750 to go', next: 'next transfer at 5,000 sat' });
   world.files.settings = undefined;
 
   // Drawn while the balance is on its way to the wallet, a failed try included.
@@ -352,7 +358,7 @@ test('the strip draws how far the balance is from the threshold, while the trans
     ['failed', 'next try in 5 min'],
   ]) {
     world.files.status = sweepStatus(NOW, { state, nextAttemptAt: NOW + 5 * MINUTE });
-    assert.deepEqual(await stripOf(), { filled: 100, left: 0, next: caption }, state);
+    assert.deepEqual(await stripOf(), { filled: 100, left: 0, toGo: null, next: caption }, state);
   }
   // Not drawn when the balance is not on its way anywhere, or not known.
   for (const state of ['no-offer', 'invalid-offer', 'own-offer', 'no-password', 'wrong-chain', 'phoenixd-unreachable', 'something-new']) {
@@ -365,7 +371,7 @@ test('the strip draws how far the balance is from the threshold, while the trans
   assert.equal(await stripOf(), null, 'no report');
 
   const down = await setup({ env: { PHOENIXD_URL: 'http://127.0.0.1:9' }, files: { status: sweepStatus(NOW) } });
-  assert.doesNotMatch((await down.get('/')).text, /class="strip"|class="level"/);
+  assert.doesNotMatch((await down.get('/')).text, /class="strip |class="level"/);
 });
 
 test('before the first channel, what came in is shown as fee credit and not as a balance of zero', async () => {
@@ -376,7 +382,7 @@ test('before the first channel, what came in is shown as fee credit and not as a
   const donations = (await world.get('/')).text.split('<section id="transfer"')[0];
   assert.match(textOf(donations), /651 sat held as fee credit until the first channel opens/);
   assert.doesNotMatch(textOf(donations), /0 sat in the node|next transfer/);
-  assert.match(donations, /<div class="strip held" aria-hidden="true"><span class="part w65 p1"><b>420<\/b><\/span><span class="part w35 p0"><b>231<\/b><\/span><\/div>/);
+  assert.match(donations, /<div class="strip held n2" aria-hidden="true"><span class="part p0 w35 c3"><b>231<\/b><\/span><span class="part p1 w65 c3"><b>420<\/b><\/span><\/div>/);
   // Once there is a channel, or a balance, the credit is back among the facts of the node.
   world.fake.state.channels = [{ state: 'Normal', inboundLiquiditySat: 5000 }];
   assert.match(textOf((await world.get('/')).text), /0 sat in the node/);
@@ -395,25 +401,64 @@ test('the balance is written whole, whatever its size', async () => {
   }
 });
 
-test('the strip is made of the donations still in the node, the oldest first', () => {
+test('the strip is made of the donations still in the node, in the order of the list', async () => {
   const donations = [{ amountSat: 210 }, { amountSat: 21 }, { amountSat: 420 }, { amountSat: 1000 }];
   const sats = (parts) => parts.map((part) => [part.sat, part.index]);
-  assert.deepEqual(sats(dashboard.partsOf(651, donations)), [[420, 2], [21, 1], [210, 0]]);
+  assert.deepEqual(sats(dashboard.partsOf(651, donations)), [[210, 0], [21, 1], [420, 2]]);
   // A donation partly gone, and an amount no known donation explains.
-  assert.deepEqual(sats(dashboard.partsOf(300, donations)), [[69, 2], [21, 1], [210, 0]]);
-  assert.deepEqual(sats(dashboard.partsOf(5000, donations)), [[3349, null], [1000, 3], [420, 2], [21, 1], [210, 0]]);
+  assert.deepEqual(sats(dashboard.partsOf(300, donations)), [[210, 0], [21, 1], [69, 2]]);
+  assert.deepEqual(sats(dashboard.partsOf(5000, donations)), [[210, 0], [21, 1], [420, 2], [1000, 3], [3349, null]]);
   assert.deepEqual(dashboard.partsOf(0, donations), []);
-  // However many there are, the strip keeps a bounded number of parts.
-  const many = dashboard.partsOf(500, Array.from({ length: 100 }, () => ({ amountSat: 5 })));
-  assert.equal(many.length, 15);
-  assert.equal(many.reduce((sum, part) => sum + part.sat, 0), 500);
+  // Five fit; of more, the older ones are one part, which counts them when it
+  // is made of nothing else.
+  const several = (count) => Array.from({ length: count }, () => ({ amountSat: 5 }));
+  assert.deepEqual(sats(dashboard.partsOf(25, several(9))), [[5, 0], [5, 1], [5, 2], [5, 3], [5, 4]]);
+  const many = dashboard.partsOf(500, several(100));
+  assert.deepEqual(sats(many), [[5, 0], [5, 1], [5, 2], [5, 3], [480, null]]);
+  assert.equal(many[4].older, 96);
+  assert.equal(dashboard.partsOf(501, several(100))[4].older, undefined);
+
+  // On the page: the newest first, as in the list, each with its number.
+  const world = await setup({ files: { status: sweepStatus(NOW) } });
+  for (let index = 1; index <= 8; index += 1) world.fake.receive(index * 10, { at: NOW - (9 - index) * HOUR });
+  world.fake.state.balanceSat = 360;
+  const page = (await world.get('/')).text;
+  const labels = /<div class="strip n6"[^>]*>(.*?)<\/div>/.exec(page)[1].match(/(?<=<b>)[^<]*/g);
+  assert.deepEqual(labels, ['80', '70', '60', '50', '4 older', '640 to go']);
+});
+
+test('the channel says in words how full it is, however small its share', async () => {
+  const world = await setup();
+  for (const [balanceSat, inboundLiquiditySat, words, blocks] of [
+    [0, 1_861_204, '0 sat in the node empty', ['rest w100']],
+    [651, 1_861_204, '651 sat in the node less than 1% full', ['part w1', 'rest w100']],
+    [500_000, 1_500_000, '500,000 sat in the node 25% full', ['part w25', 'rest w75']],
+    // Never full while something can still come in.
+    [999_999, 1, '999,999 sat in the node 99% full', ['part w100', 'rest w1']],
+    [1000, 0, '1,000 sat in the node 100% full', ['part w100']],
+  ]) {
+    world.fake.state.balanceSat = balanceSat;
+    world.fake.state.channels = [{ state: 'Normal', inboundLiquiditySat }];
+    const node = (await world.get('/')).text.split('<section id="node"')[1];
+    assert.match(textOf(node), new RegExp(' ' + words + ' '));
+    assert.deepEqual(/<div class="strip room"[^>]*>(.*?)<\/div>/.exec(node)[1].match(/(?<=class=")[^"]*/g), blocks);
+  }
+  // One open channel is said once; anything else is listed.
+  assert.doesNotMatch(textOf((await world.get('/')).text), /Channels? (Open|Offline)/);
+  world.fake.state.channels = [{ state: 'Normal', inboundLiquiditySat: 5 }, { state: 'Offline', inboundLiquiditySat: 0 }];
+  assert.match(textOf((await world.get('/')).text), /Channels Open, Offline/);
 });
 
 test('what left for the wallet stands in the list, right before the donations it carried', async () => {
   const world = await setup({ files: { status: sweepStatus(NOW) } });
   world.fake.receive(700, { externalId: 'first', at: NOW - 5 * HOUR });
   world.fake.receive(400, { externalId: 'second', at: NOW - 4 * HOUR });
-  sendOut(world, 1092, 8, NOW - 4 * HOUR + MINUTE);
+  // What sendAll does of 1,100 sat: 1,091.633 sat for the wallet, which
+  // phoenixd says is 1,091, and a fee of 8.367.
+  world.fake.state.outgoing.unshift({
+    type: 'outgoing_payment', subType: 'lightning', paymentId: 'fractions', isPaid: true,
+    sent: 1100, fees: 8367, completedAt: NOW - 4 * HOUR + MINUTE, createdAt: NOW - 4 * HOUR + MINUTE,
+  });
   world.fake.receive(300, { externalId: 'third', at: NOW - 2 * HOUR });
   // Neither a payment that failed nor one that is not Lightning is a transfer.
   sendOut(world, 5000, 24, NOW - 3 * HOUR, { isPaid: false });
@@ -422,25 +467,26 @@ test('what left for the wallet stands in the list, right before the donations it
   const feed = /<ol class="feed">(.*?)<\/ol>/.exec(page)[1];
   assert.match(
     textOf(feed),
-    /^ 300 sat third 2 h ago 1,092 sat sent to your wallet, fee 8 sat 3 h ago 400 sat second 4 h ago 700 sat first 5 h ago $/,
+    /^ 300 sat third 2 h ago 1,091 sat sent to your wallet, fee 9 sat 3 h ago 400 sat second 4 h ago 700 sat first 5 h ago $/,
   );
-  // It is drawn as the two donations it carried.
-  assert.match(feed, /<div class="strip small" aria-hidden="true"><span class="part w64"><\/span><span class="part w36"><\/span><\/div>/);
-  assert.match(textOf(page), /Automatic transfer 1,092 sat sent in 30 days/);
-  assert.match(textOf(page), /Last transfers 1,092 sat sent to your wallet, fee 8 sat 3 h ago/);
+  assert.match(textOf(page), /Automatic transfer 1,091 sat sent in 30 days/);
+  assert.match(textOf(page), /Last transfers 1,091 sat sent to your wallet, fee 9 sat 3 h ago/);
 
   // Paid by hand, to an invoice: not what the transfer does, and not counted as sent.
   sendOut(world, 50, 4, NOW - HOUR, { invoice: 'lnbc1' });
   const after = textOf((await world.get('/')).text);
   assert.match(after, /50 sat paid to an invoice, fee 4 sat/);
-  assert.match(after, /Automatic transfer 1,092 sat sent in 30 days/);
+  assert.match(after, /Automatic transfer 1,091 sat sent in 30 days/);
 
   // Without the list, the one transfer the report names.
   const reported = await setup({
     files: { status: sweepStatus(NOW, { lastTransfer: { at: NOW - 3 * HOUR, amountSat: 20_873, feeSat: 87 } }) },
     options: { phoenixd: await readerWithout('transfers') },
   });
-  assert.match(textOf((await reported.get('/')).text), /20,873 sat sent 3 h ago/);
+  const told = textOf((await reported.get('/')).text);
+  assert.match(told, /20,873 sat sent 3 h ago/);
+  // Its fee is counted otherwise in the report: left out rather than told twice.
+  assert.match(told, /Last transfers 20,873 sat sent to your wallet 3 h ago/);
 });
 
 test('only a Lightning payment that succeeded counts as sent, whatever phoenixd lists', async () => {
@@ -460,9 +506,10 @@ test('only a Lightning payment that succeeded counts as sent, whatever phoenixd 
     password: LIMITED_PASSWORD,
     fetchImpl: async () => new Response(JSON.stringify(list)),
   });
-  // The newest first, the fee rounded down to a sat and taken out of what was sent.
+  // The newest first. The wallet got 1,091.6 sat: 1,091 whole ones, as phoenixd
+  // counts them, and the rest of what left is the cost.
   assert.deepEqual(await reader.transfers(), [
-    { at: NOW - HOUR + 5, startedAt: NOW - HOUR, amountSat: 1092, feeSat: 8, toOffer: true },
+    { at: NOW - HOUR + 5, startedAt: NOW - HOUR, amountSat: 1091, feeSat: 9, toOffer: true },
     { at: NOW - DAY, startedAt: NOW - DAY, amountSat: 6, feeSat: 4, toOffer: false },
   ]);
 });

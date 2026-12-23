@@ -407,7 +407,10 @@ export class PhoenixdReader {
       .slice(0, PAYMENTS_READ)
       .map((payment) => {
         // `sent` counts the fee, in satoshis; `fees` is in millisatoshis.
-        const feeSat = Math.min(payment.sent, Math.floor(payment.fees / 1000));
+        // The wallet got the whole satoshis under what is left of it, which
+        // is what phoenixd itself says it got; the rest is what it cost, and
+        // the two add up to what left the node.
+        const feeSat = Math.min(payment.sent, Math.ceil(payment.fees / 1000));
         return {
           at: isCount(payment.completedAt) ? payment.completedAt : payment.createdAt,
           startedAt: payment.createdAt,
@@ -524,7 +527,10 @@ export async function gather({
     // Without the list of phoenixd, the one transfer its report names.
     transfers:
       transfers.value ??
-      (sweep?.lastTransfer ? [{ ...sweep.lastTransfer, startedAt: sweep.lastTransfer.at, toOffer: true }] : []),
+      // Its fee is cut to the satoshi below, unlike those of the list: not told.
+      (sweep?.lastTransfer
+        ? [{ ...sweep.lastTransfer, feeSat: null, startedAt: sweep.lastTransfer.at, toOffer: true }]
+        : []),
     transfersKnown: transfers.value !== null,
     thresholdSat: readThreshold(settingsText) ?? config.defaultThresholdSat,
     sweep,
@@ -746,7 +752,7 @@ function nodeState(model) {
       kind: 'waiting',
       word: 'No channel yet',
       headline: 'No channel yet',
-      note: 'Donations add to the fee credit until it covers the cost of the first channel.',
+      note: 'A channel is what donations come in through. The first ones pay for opening it.',
     };
   }
   const open = node.channels.filter((channel) => channel.state === 'Normal');
@@ -766,7 +772,10 @@ function nodeState(model) {
     kind: 'ready',
     word: 'Ready',
     headline: escapeHtml(formatSat(inboundSat)) + ' can still come in',
-    note: open.length === 1 ? 'The channel is open.' : counted(open.length, 'channel is', 'channels are') + ' open.',
+    note:
+      open.length === 1
+        ? 'The channel is open: donations can come in.'
+        : open.length + ' channels are open: donations can come in.',
     inboundSat,
     balanceSat: balance.balanceSat,
   };
@@ -782,49 +791,86 @@ function overallState(nodeNow, transferNow) {
 }
 
 // ---------------------------------------------------------------------------
-// The strip: the balance drawn as the donations it is made of, the oldest on
-// the left, and the room left before the next transfer. A transfer is drawn
-// the same way, as the donations it carried. Widths are classes of the
-// stylesheet, in hundredths: the page holds no inline style.
+// The strip: the balance drawn as the donations it is made of, in the order of
+// the list, the newest first, and the room left before the next transfer. Every
+// block says its number: one too small for it is drawn wider than its share.
+// Widths are classes of the stylesheet, in hundredths: the page holds no
+// inline style.
 // ---------------------------------------------------------------------------
 
-const STRIP_PARTS = 14;
+// As many blocks as the narrowest phone has room for, each with its number.
+const STRIP_PARTS = 5;
+
+// The longest text a block keeps room for.
+const LABEL_LENGTH = 12;
 
 const widthClass = (part, whole) => 'w' + Math.min(100, Math.max(1, Math.round((part / whole) * 100)));
 
-// The donations that make up an amount, the newest first in `donations` and
-// the oldest first in the answer. What no known donation explains, and what
-// would not fit, is one part of its own.
+// The donations that make up an amount, the newest first, as they are given.
+// The older ones that would not fit are one part, which counts them; what no
+// known donation explains is part of it, or one of its own, and has no count.
 export function partsOf(amountSat, donations) {
   const parts = [];
   let left = amountSat;
   for (const [index, donation] of donations.entries()) {
-    if (left <= 0 || parts.length === STRIP_PARTS) break;
+    if (left <= 0) break;
     const sat = Math.min(left, donation.amountSat);
     if (sat > 0) parts.push({ sat, index, donation });
     left -= sat;
   }
   if (left > 0) parts.push({ sat: left, index: null, donation: null });
-  return parts.reverse();
+  if (parts.length <= STRIP_PARTS) return parts;
+  const older = parts.splice(STRIP_PARTS - 1);
+  return [
+    ...parts,
+    {
+      sat: older.reduce((sum, part) => sum + part.sat, 0),
+      index: null,
+      donation: null,
+      ...(left > 0 ? {} : { older: older.length }),
+    },
+  ];
 }
 
-function stripHtml(parts, wholeSat, { labels = false, isFresh = () => false, name = 'strip' } = {}) {
+// `toGo` is what the empty block says, `name` the look of the strip.
+function stripHtml(parts, wholeSat, { isFresh = () => false, name = 'strip', toGo = '' } = {}) {
   const filled = parts.reduce((sum, part) => sum + part.sat, 0);
   const whole = Math.max(wholeSat, filled, 1);
+  // The class says how long the text is, in digits: the room a block keeps
+  // for it. A word takes less than as many digits.
+  const lengthOf = (text) => Math.min(LABEL_LENGTH, /[a-z]/.test(text) ? text.length - 1 : text.length);
+  const block = (kind, sat, text) =>
+    '<span class="' + kind + ' ' + widthClass(sat, whole) + (text ? ' c' + lengthOf(text) : '') +
+    '">' + (text ? '<b>' + escapeHtml(text) + '</b>' : '') + '</span>';
   return (
-    '<div class="' + name + '" aria-hidden="true">' +
+    '<div class="' + name + ' n' + (parts.length + (whole > filled ? 1 : 0)) + '" aria-hidden="true">' +
     parts
-      .map(
-        (part) =>
-          '<span class="part ' + widthClass(part.sat, whole) +
-          (part.donation === null ? ' other' : '') +
-          (labels && part.index !== null ? ' p' + part.index : '') +
-          (part.donation !== null && isFresh(part.donation) ? ' fresh' : '') + '">' +
-          (labels ? '<b>' + escapeHtml(SAT_FORMAT.format(part.sat)) + '</b>' : '') + '</span>',
+      .map((part) =>
+        block(
+          'part' + (part.donation === null ? ' other' : '') + (part.index === null ? '' : ' p' + part.index) +
+            (part.donation !== null && isFresh(part.donation) ? ' fresh' : ''),
+          part.sat,
+          part.older ? part.older + ' older' : SAT_FORMAT.format(part.sat),
+        ),
       )
       .join('') +
-    (whole > filled ? '<span class="rest ' + widthClass(whole - filled, whole) + '"></span>' : '') +
+    (whole > filled ? block('rest', whole - filled, toGo) : '') +
     '</div>'
+  );
+}
+
+// How full a channel is: two blocks, and the share in words, since a block of
+// a few satoshis beside millions is drawn much wider than it is.
+function roomHtml(balanceSat, inboundSat) {
+  const whole = balanceSat + inboundSat;
+  const share = whole === 0 ? 0 : (balanceSat / whole) * 100;
+  const full =
+    balanceSat === 0 ? 'empty' : share < 1 ? 'less than 1% full' : Math.min(inboundSat > 0 ? 99 : 100, Math.round(share)) + '% full';
+  return (
+    '<div class="strip room" aria-hidden="true">' +
+    (balanceSat > 0 ? '<span class="part ' + widthClass(balanceSat, whole) + '"></span>' : '') +
+    (inboundSat > 0 ? '<span class="rest ' + widthClass(inboundSat, whole) + '"></span>' : '') + '</div>' +
+    '<p class="level"><span>' + escapeHtml(formatSat(balanceSat)) + ' in the node</span> <span class="next">' + full + '</span></p>'
   );
 }
 
@@ -835,9 +881,10 @@ function chargeHtml(model, transferNow) {
   if (balance === null) return '';
   const draw = (sat, wholeSat, name) =>
     stripHtml(partsOf(sat, model.donations ?? []), wholeSat, {
-      labels: true,
       isFresh: (donation) => isFresh(donation, model),
       name,
+      // A node that does not answer promises nothing about what is next.
+      toGo: model.answered ? SAT_FORMAT.format(wholeSat - sat) + ' to go' : '',
     });
   const level = (sat, unit, next) =>
     '<p class="level"><span><span class="amount">' + sat + '</span> <span class="unit">' + unit + '</span></span>' +
@@ -870,7 +917,6 @@ function chargeHtml(model, transferNow) {
     : balance.balanceSat - sumOf((model.donations ?? []).filter((donation) => isFresh(donation, model)));
   return (
     open + (drawn ? draw(balance.balanceSat, thresholdSat, 'strip') : '') +
-    // A node that does not answer promises nothing about what is next.
     level(rollHtml(formatSat(balance.balanceSat), wasSat < 0 ? null : formatSat(wasSat)), 'in the node', model.answered ? next : '')
   );
 }
@@ -946,14 +992,13 @@ function donationRow(donation, index, model) {
   );
 }
 
-function transferRow(transfer, carried, model) {
-  const totalSat = transfer.amountSat + transfer.feeSat;
+function transferRow(transfer, model) {
   return (
     '<li class="sent' + (isFresh(transfer, model) ? ' fresh' : '') + '"><div class="line">' +
-    stripHtml(partsOf(totalSat, carried), totalSat, { name: 'strip small' }) +
+    '<p class="out" aria-hidden="true">' + ICONS.send + '</p>' +
     '<p class="said"><b>' + escapeHtml(formatSat(transfer.amountSat)) + '</b> ' +
-    (transfer.toOffer ? 'sent<span class="to"> to your wallet</span>' : 'paid<span class="to"> to an invoice</span>') +
-    '<span class="fee">, fee ' + escapeHtml(formatSat(transfer.feeSat)) + '</span></p>' +
+    (transfer.toOffer ? 'sent to your wallet' : 'paid to an invoice') +
+    (transfer.feeSat === null ? '' : ', <span class="fee">fee ' + escapeHtml(formatSat(transfer.feeSat)) + '</span>') + '</p>' +
     '<p class="when">' + timeHtml(transfer.at, model.now) + '</p></div></li>'
   );
 }
@@ -963,16 +1008,13 @@ function transferRow(transfer, carried, model) {
 export function feedOf(donations, transfers) {
   const feed = [];
   let next = 0;
-  const outgoing = [...transfers].sort((a, b) => b.startedAt - a.startedAt);
-  outgoing.forEach((transfer, position) => {
+  for (const transfer of [...transfers].sort((a, b) => b.startedAt - a.startedAt)) {
     while (next < donations.length && donations[next].at > transfer.startedAt) {
       feed.push({ donation: donations[next], index: next });
       next += 1;
     }
-    const before = outgoing[position + 1]?.startedAt ?? -Infinity;
-    const carried = donations.slice(next).filter((donation) => donation.at > before);
-    feed.push({ transfer, carried });
-  });
+    feed.push({ transfer });
+  }
   for (; next < donations.length; next += 1) feed.push({ donation: donations[next], index: next });
   return feed;
 }
@@ -990,7 +1032,7 @@ function feedHtml(model) {
   let cut = null;
   for (const item of feed) {
     if (cut === null && shown === DONATIONS_SHOWN && !item.transfer) cut = rows.length;
-    rows.push(item.transfer ? transferRow(item.transfer, item.carried, model) : donationRow(item.donation, item.index, model));
+    rows.push(item.transfer ? transferRow(item.transfer, model) : donationRow(item.donation, item.index, model));
     if (!item.transfer) shown += 1;
   }
   const older = donations.length - DONATIONS_SHOWN;
@@ -1024,7 +1066,8 @@ function fact(label, value, note) {
 // has no field for it, on purpose.
 const OFFER_HELP =
   '<div class="help"><p>To turn it on, open Settings, Advanced settings, Terminal in umbrelOS, choose umbrelOS, ' +
-  'and write the BOLT12 offer of your wallet (it starts with lno1) to this file:</p>' +
+  'and write the BOLT12 offer of your wallet to the file below. An offer is a payment address your wallet can reuse, ' +
+  'and starts with lno1.</p>' +
   '<pre><code>~/umbrel/app-data/pandul-lightning-address/data/sweep/offer</code></pre></div>';
 
 function transferHtml(model, transferNow, form) {
@@ -1033,7 +1076,12 @@ function transferHtml(model, transferNow, form) {
   // The two ends of the offer name a destination only while it is one.
   if (sweep?.offerHint) {
     facts.push(
-      fact(transferNow.needsOffer ? 'Offer in the file' : 'Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'),
+      fact(
+        transferNow.needsOffer ? 'Offer in the file' : 'Sends to',
+        '<code>' + escapeHtml(sweep.offerHint) + '</code>',
+        (transferNow.needsOffer ? '' : 'The offer of your wallet, a payment address it can reuse. ') +
+          'Only its two ends are shown.',
+      ),
     );
   }
   if (sweep?.lastFailure) {
@@ -1045,9 +1093,7 @@ function transferHtml(model, transferNow, form) {
       ),
     );
   }
-  const latest = feedOf(model.donations ?? [], transfers)
-    .filter((item) => item.transfer)
-    .slice(0, 5);
+  const latest = transfers.slice(0, 5);
   const describedBy = 'threshold-help' + (form.error ? ' threshold-error' : '');
   return (
     '<section id="transfer" class="view" aria-labelledby="transfer-title"><div class="region">' +
@@ -1078,7 +1124,7 @@ function transferHtml(model, transferNow, form) {
     (facts.length ? '<dl class="facts">' + facts.join('') + '</dl>' : '') +
     (latest.length
       ? '<div class="latest"><h3>Last transfers</h3><ol class="feed">' +
-        latest.map((item) => transferRow(item.transfer, item.carried, model)).join('') + '</ol></div>'
+        latest.map((transfer) => transferRow(transfer, model)).join('') + '</ol></div>'
       : '') +
     '</div></section>'
   );
@@ -1087,12 +1133,14 @@ function transferHtml(model, transferNow, form) {
 // Two things read elsewhere, rarely: the page says where and shows neither.
 const SEED_HELP =
   '<details class="fold"><summary><span>Back up the seed</span>' + ICONS.more + '</summary>' +
-  '<p>This page never shows the 12 words of the node. To read them, open Settings, Advanced settings, ' +
-  'Terminal in umbrelOS, choose App, then Lightning Address, and run:</p>' +
+  '<p>The seed is the 12 words that bring back the node and its sats. This page never shows them. ' +
+  'To read them, open Settings, Advanced settings, Terminal in umbrelOS, choose App, then Lightning Address, ' +
+  'and run:</p>' +
   '<pre><code>cat /phoenix/.phoenix/seed.dat</code></pre></details>';
 const ZAP_KEY_HELP =
-  '<details class="fold"><summary><span>Find the zap key</span>' + ICONS.more + '</summary>' +
-  '<p>The public key that signs the zap receipts is in the logs. Open Settings, Troubleshoot, App, ' +
+  '<details class="fold"><summary><span>Find the Nostr zap key</span>' + ICONS.more + '</summary>' +
+  '<p>Zaps are donations sent from Nostr apps. This app signs a receipt for each one, and the website of the ' +
+  'address names the public key it signs with. To read that key, open Settings, Troubleshoot, App, ' +
   'Lightning Address in umbrelOS and look for the line with:</p>' +
   '<pre><code>nostr-enabled</code></pre></details>';
 
@@ -1104,24 +1152,19 @@ function nodeHtml(model, nodeNow) {
       fact(
         'Fee credit',
         escapeHtml(formatSat(balance.feeCreditSat)),
-        'Held by ACINQ to pay for the next channel. It cannot be withdrawn.',
+        'Set aside by ACINQ, which opens the channels, to pay for the next one. It cannot be withdrawn.',
       ),
     );
   }
   if (node !== null) {
-    if (node.channels.length > 0) {
+    // One open channel is what the region says already.
+    if (nodeNow.kind !== 'ready' || node.channels.length > 1) {
       const states = model.answered ? node.channels.map((channel) => CHANNEL_STATES[channel.state] ?? channel.state) : ['Unknown'];
-      facts.push(fact(states.length === 1 ? 'Channel' : 'Channels', escapeHtml(states.join(', '))));
+      if (states.length > 0) facts.push(fact(states.length === 1 ? 'Channel' : 'Channels', escapeHtml(states.join(', '))));
     }
     facts.push(fact('Software', 'phoenixd ' + escapeHtml(node.version) + ' on ' + escapeHtml(node.chain)));
   }
-  const room =
-    nodeNow.kind === 'ready'
-      ? stripHtml(
-          nodeNow.balanceSat > 0 ? [{ sat: nodeNow.balanceSat, index: null, donation: {} }] : [],
-          nodeNow.balanceSat + nodeNow.inboundSat,
-        ) + '<p class="level"><span>' + escapeHtml(formatSat(nodeNow.balanceSat)) + ' in the node</span></p>'
-      : '';
+  const room = nodeNow.kind === 'ready' ? roomHtml(nodeNow.balanceSat, nodeNow.inboundSat) : '';
   return (
     '<section id="node" class="view" aria-labelledby="node-title"><div class="region">' +
     '<h2 id="node-title">Node</h2>' +
@@ -1402,13 +1445,19 @@ export const STYLE = [
   '.strip + .level { margin-block-start: var(--s3); }',
   '.amount { color: var(--on-region); font-size: var(--large); font-weight: 700; letter-spacing: -0.01em; overflow-wrap: anywhere; }',
   '.strip { display: flex; gap: 3px; height: 3rem; }',
-  '.part, .rest { flex: 1 1 0; min-width: 3px; border-radius: var(--r2); }',
-  '.part {',
-  '  container-type: inline-size; display: flex; align-items: flex-end; overflow: hidden;',
-  '  background: var(--on-region); color: var(--region);',
-  '}',
-  '.part b { display: none; padding: var(--s1) var(--s2); font-size: var(--small); font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; }',
-  '@container (min-width: 2.5rem) { .part b { display: block; } }',
+  '.part, .rest { container-type: inline-size; flex: 1 1 0; display: flex; align-items: flex-end; min-width: 3px; overflow: hidden; border-radius: var(--r2); }',
+  '.part { min-width: min(var(--need), var(--fair)); background: var(--on-region); color: var(--region); }',
+  // A block keeps room for its number, up to a fair share of the strip, and
+  // does not print a number it would cut. The shares add up to less than the
+  // strip, whatever the blocks.
+  '.strip b { display: none; padding: var(--s1) var(--s2); font-size: var(--small); font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; white-space: nowrap; }',
+  ...Array.from({ length: LABEL_LENGTH }, (unused, index) => {
+    const need = (1.03 + (index + 1) * 0.5).toFixed(4) + 'rem';
+    return '.c' + (index + 1) + ' { --need: ' + need + '; } @container (min-width: ' + need + ') { .c' + (index + 1) + ' b { display: block; } }';
+  }),
+  ...Array.from({ length: STRIP_PARTS }, (unused, index) => '.n' + (index + 1) + ' { --fair: calc(100% / ' + (index + 1) + ' - 3px); }'),
+  '.n6 { --fair: 15%; } .strip:not(.n1, .n2, .n3, .n4) .other { --fair: 25%; }',
+  '.room .part, .room .rest { min-width: 1.5rem; }',
   '.part.other, .stale .part { background: var(--on-region-soft); }',
   '.rest { box-shadow: inset 0 0 0 1.5px var(--region-line); }',
   '.held .part { background: none; box-shadow: inset 0 0 0 1.5px currentColor; color: var(--on-region); }',
@@ -1431,14 +1480,11 @@ export const STYLE = [
   '.said { grid-column: 2; overflow-wrap: anywhere; text-wrap: pretty; text-align: match-parent; overflow: clip; overflow-clip-margin: 2px; }',
   '.said.none { color: var(--text-soft); }',
   '.when { grid-column: 2; color: var(--text-soft); font-size: var(--small); }',
-  '.sent > .line { grid-template-columns: var(--sum) minmax(0, 1fr) auto; padding-block: var(--s3); color: var(--text-soft); font-size: var(--small); }',
-  '.sent .said { grid-row: 1; }',
-  '.sent .when { grid-column: 3; grid-row: 1; }',
-  '.to { display: none; } .fee { white-space: nowrap; }',
+  '.sent > .line { color: var(--text-soft); font-size: var(--small); }',
+  '.out { text-align: end; } .out .icon { vertical-align: -0.25em; }',
+  '.fee { white-space: nowrap; }',
   '.sent b { color: var(--text); font-weight: 600; }',
   '.sent + .gift > .line { border-block-start: 0; }',
-  '.strip.small { grid-row: 1; height: 0.5rem; gap: 2px; align-self: center; }',
-  '.strip.small .part { background: var(--faint); border-radius: var(--r1); min-width: 2px; }',
   '.older > .feed { border-block-start: 1px solid var(--line); }',
   'summary { display: flex; align-items: center; justify-content: space-between; min-height: 3rem; gap: var(--s3); cursor: pointer; list-style: none; font-weight: 600; }',
   'summary::-webkit-details-marker { display: none; }',
@@ -1458,7 +1504,7 @@ export const STYLE = [
   // The transfer and the node.
   '#transfer .region h2, #node .region h2 { font-size: var(--body); font-weight: 600; }',
   '.headline { margin-block-start: var(--s2); max-width: 14em; font-size: var(--headline); font-weight: 700; line-height: 1.02; letter-spacing: -0.03em; text-wrap: balance; }',
-  '#node .strip { margin-block-start: var(--s6); }',
+  '.room { margin-block-start: var(--s6); }',
   '.facts > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 var(--s4); align-items: baseline; padding-block: var(--s3); border-block-start: 1px solid var(--line); }',
   '.facts > div:first-child { border-block-start: 0; }',
   '.facts dt { color: var(--text-soft); }',
@@ -1496,7 +1542,9 @@ export const STYLE = [
   '.saved { width: fit-content; margin-block-start: var(--s2); padding: 0 var(--s2); border-radius: var(--r2); background: var(--new); color: var(--on-new); font-size: var(--small); font-weight: 600; }',
   '.latest { border-block-start: 1px solid var(--line); padding-block-start: var(--s4); }',
   '.latest h3 { font-size: var(--body); font-weight: 600; }',
-  '.latest .sent > .line { padding-block: var(--s2); }',
+  // Under their own title they need no arrow.
+  '.latest .sent > .line { grid-template-columns: minmax(0, 1fr) auto; padding-block: var(--s2); }',
+  '.latest .out { display: none; } .latest .said { grid-column: 1; } .latest .when { grid-column: 2; grid-row: 1; }',
 
   // The bar of tabs, floating at the bottom of a phone.
   '.tabs {',
@@ -1550,7 +1598,6 @@ export const STYLE = [
   '@media (min-width: 38em) {',
   '  :root { --sum: 5.5rem; }',
   '  .line { grid-template-columns: var(--sum) minmax(0, 1fr) auto; }',
-  '  .to { display: inline; }',
   '  .said { grid-row: 1; }',
   '  .when { grid-column: 3; grid-row: 1; }',
   '  .columns { display: grid; grid-template-columns: var(--sum) minmax(0, 1fr) auto; column-gap: var(--s4); padding-block-end: var(--s1); color: var(--text-soft); font-size: var(--small); }',
@@ -1560,15 +1607,17 @@ export const STYLE = [
   // A screen wide enough for two columns: the region holds the left one, and
   // stays while the rest scrolls. Not on a low window, where it would not fit.
   '@media (min-width: 62.5em) and (min-height: 36em) {',
-  '  :root { --panel: clamp(22rem, 32vw, 36rem); --inset: clamp(1.75rem, 2.6vw, 3rem); --display: clamp(3rem, 4.5vw, 5rem); --headline: clamp(2.25rem, 3.2vw, 3.25rem); }',
+  '  :root { --panel: clamp(22rem, 32vw, 36rem); --inset: clamp(1.75rem, 2.6vw, 3rem); --headline: clamp(2.25rem, 3.2vw, 3.25rem); --display: calc((var(--panel) - 2 * var(--inset)) / 7.3); }',
   '  body:not(.plain)::before { content: ""; position: fixed; inset-block: 0; inset-inline-start: 0; width: var(--panel); background: var(--region); }',
   '  .top { position: fixed; z-index: 2; inset-block-start: 0; inset-inline-start: 0; width: var(--panel); padding: var(--s6) calc(var(--inset) - var(--s3)) 0 var(--inset); }',
   '  .region { position: fixed; z-index: 1; inset-block: 5rem 0; inset-inline-start: 0; width: var(--panel); padding: var(--s8) var(--inset) 7rem; overflow-y: auto; }',
-  '  #donations .region, .waiting-page .region, #transfer .region, #node .region { display: flex; flex-direction: column; justify-content: space-between; gap: var(--s6); }',
-  '  .bone.bar { height: 5.5rem; }',
-  '  #transfer .region, #node .region { justify-content: center; gap: 0; }',
-  '  .news { margin-block: auto; }',
-  '  .region .strip { flex: none; height: 5.5rem; }',
+  '  .news h2 { max-width: none; }',
+  '  .region .strip { height: 5.5rem; } .room .part, .room .rest { min-width: 2.75rem; }',
+  // The strip takes the height that is left, so that the region is one block
+  // from the news to the balance.
+  '  #donations .region, .waiting-page .region { gap: var(--s8); }',
+  '  .charge { display: flex; flex-direction: column; } .charge:has(.strip, .bar) { flex: 1 1 auto; }',
+  '  .charge .strip, .bone.bar { flex: 1 1 5.5rem; height: auto; min-height: 5.5rem; max-height: clamp(5.5rem, 24vh, 18rem); }',
   '  .state, .refresh span { font-size: var(--small); }',
   '  #page main, .waiting-page .body { margin-inline-start: var(--panel); }',
   '  .body { max-width: 50rem; padding: var(--s8) clamp(2rem, 4vw, 4rem) var(--s16); }',
@@ -1596,8 +1645,7 @@ export const STYLE = [
   '  #transfer .region h2, #node .region h2 { font-size: var(--body); font-weight: 400; color: var(--text-soft); }',
   '  .headline { margin-block-start: var(--s1); font-size: var(--large); line-height: 1.25; letter-spacing: -0.012em; }',
   '  .view .note { margin-block-start: var(--s1); color: var(--text-soft); font-size: var(--small); }',
-  '  #node .strip { height: 0.75rem; gap: 2px; margin-block-start: var(--s4); }',
-  '  #node .part, #node .rest { border-radius: var(--r1); }',
+  '  .room.strip { height: 0.75rem; margin-block-start: var(--s4); } .room .part, .room .rest { min-width: 0.75rem; border-radius: var(--r1); }',
   '  #node .part { background: var(--text); }',
   '  #node .rest { background: var(--line); box-shadow: none; }',
   '  #node .level { margin-block-start: var(--s2); color: var(--text-soft); font-size: var(--small); }',
@@ -1661,7 +1709,7 @@ export const STYLE = [
   // Colours forced by the system: the drawings keep theirs.
   '@media (forced-colors: active) {',
   '  .part, .rest, .state i, .tabs i { forced-color-adjust: none; }',
-  '  .part, .strip.small .part { background: CanvasText; color: Canvas; } .state i, .tabs i { background: Highlight; }',
+  '  .part, .part.other { background: CanvasText; color: Canvas; } .rest { color: CanvasText; } .state i, .tabs i { background: Highlight; }',
   '  .rest, #node .rest { background: none; border: 1px solid CanvasText; }',
   '  .new .sum b { outline: 2px solid Highlight; }',
   '  button, .button, .state.problem, .tabs { border: 1px solid; } .tabs a { text-decoration: var(--mark, none) 2px; }',

@@ -137,10 +137,17 @@ assert.ok(report.lastTransfer.amountSat > 4900);
 assert.ok(report.lastTransfer.amountSat + report.lastTransfer.feeSat <= 5000);
 page = ask('/');
 assert.match(textOf(page.text), / 0 sat in the node/);
-// What left is the balance less the fee, as phoenixd lists it.
-const left = (5000 - report.lastTransfer.feeSat).toLocaleString('en-US');
-assert.match(textOf(page.text), new RegExp(' ' + left + ' sat sent in 30 days The balance is sent once it reaches 1,000 sat\\.'));
-assert.match(textOf(page.text), new RegExp(' ' + left + ' sat sent to your wallet, fee ' + report.lastTransfer.feeSat + ' sat '));
+// What the wallet got is what phoenixd answered; the page adds the cost that
+// makes the whole balance.
+const got = report.lastTransfer.amountSat;
+assert.match(
+  textOf(page.text),
+  new RegExp(' ' + got.toLocaleString('en-US') + ' sat sent in 30 days The balance is sent once it reaches 1,000 sat\\.'),
+);
+assert.match(
+  textOf(page.text),
+  new RegExp(' ' + got.toLocaleString('en-US') + ' sat sent to your wallet, fee ' + (5000 - got) + ' sat '),
+);
 step(
   'offer in place: one transfer of ' + report.lastTransfer.amountSat + ' sats, fee ' + report.lastTransfer.feeSat +
     ', sent with sendAll to the offer of the file; the page shows it',

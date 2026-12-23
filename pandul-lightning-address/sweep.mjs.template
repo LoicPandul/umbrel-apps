@@ -302,12 +302,13 @@ export class PhoenixdClient {
           continue;
         }
         if (outcome.paid !== null && outcome.paid.at >= completedAt) continue;
-        // `sent` counts the fee, in satoshis; `fees` is in millisatoshis.
-        const feeSat = Math.floor(fees / 1000);
+        // `sent` counts the fee, in satoshis; `fees` is in millisatoshis. Both
+        // numbers are cut to the satoshi below, as phoenixd does when it
+        // answers the payment itself.
         outcome.paid = {
           at: completedAt,
-          amountSat: Math.max(0, sent - feeSat),
-          feeSat,
+          amountSat: Math.max(0, sent - Math.ceil(fees / 1000)),
+          feeSat: Math.floor(fees / 1000),
           paymentHash: readPaymentHash(payment.paymentHash),
         };
       } else if (payment.completedAt == null) {

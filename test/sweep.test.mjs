@@ -645,7 +645,10 @@ test('a transfer that got no answer is not sent again while it is on its way', a
   world.fake.state.payOutcome = 'sent';
   assert.equal(await sweeper.check(), 'sent');
   assert.equal(world.payments().length, 2);
-  assert.ok(world.logs.some((entry) => entry.event === 'transfer-sent' && entry.late === true));
+  const late = world.logs.find((entry) => entry.event === 'transfer-sent' && entry.late === true);
+  // Counted as phoenixd does when it answers: 4,976.096 sat got through out of
+  // 5,000, for a fee of 23.904.
+  assert.deepEqual([late.amountSat, late.feeSat], [4976, 23]);
   assert.equal(world.status().unansweredSince, null);
 });
 

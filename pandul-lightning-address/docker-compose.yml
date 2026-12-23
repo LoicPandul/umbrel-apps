@@ -106,12 +106,12 @@ services:
       - ${APP_DATA_DIR}/data/nostr:/nostr
 
   # The way out of the zap receipts, and of nothing else: a Tor client that
-  # the LNURL server alone can ask for a connection. It is the image umbrelOS
-  # itself runs, so no other publisher is trusted. The Tor that umbrelOS
+  # the LNURL server alone can ask for a connection. The image is built by the
+  # makers of umbrelOS, so no other publisher is trusted. The Tor that umbrelOS
   # shares between all apps is left alone: any app can drive it through its
   # control port, and this one has none.
   tor:
-    image: ghcr.io/getumbrel/tor:0.4.9.11@sha256:e382b8629c0dfef6ceb396b062622d4e4e955b19d6f16b883fd2c0723ad5671a
+    image: ghcr.io/getumbrel/tor:0.4.9.14@sha256:7663d18fe37b3edd97c859aa36bb5eeaa328d86c57729db0433dff430e8abd8d
     user: "1000:1000"
     restart: on-failure
     read_only: true

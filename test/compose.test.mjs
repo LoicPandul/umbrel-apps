@@ -58,6 +58,7 @@ test('every image is pinned by digest', { skip }, () => {
 const OLDEST = {
   'acinq/phoenixd': [0, 9, 5],
   node: [26, 15, 1],
+  'ghcr.io/getumbrel/tor': [0, 4, 9, 14],
 };
 
 test('no image is older than the oldest release the app may ship', { skip }, () => {

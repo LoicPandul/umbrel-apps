@@ -1,5 +1,6 @@
-// The page the app shows on the device: balance, fee credit, last donations
-// and the state of the automatic transfer.
+// The page the app shows on the device: the donations and what they say,
+// whether everything works, what left for the wallet and the setting of the
+// automatic transfer.
 //
 // It reads phoenixd with the limited-access password, which cannot send a
 // payment, and writes one thing: the threshold of the automatic transfer,
@@ -8,7 +9,8 @@
 // umbrelOS, which asks for a session of the device before it lets a request
 // through.
 //
-// One file, no dependency, no script sent to the browser. Umbrel copies it to
+// One file, its font included, no dependency, no script sent to the browser:
+// what moves or folds on the page is HTML and CSS. Umbrel copies it to
 // dashboard.mjs through its template pass, which substitutes shell-style
 // variables: this source must never contain a dollar sign followed by a
 // letter, an underscore or an opening brace. Strings are therefore built
@@ -31,6 +33,9 @@ export const THRESHOLD_MIN_SAT = 500;
 export const THRESHOLD_MAX_SAT = 5_000_000;
 export const THRESHOLD_DEFAULT_SAT = 1000;
 
+// How many payments are read, in and out, and how many donations are listed
+// before the older ones fold.
+const PAYMENTS_READ = 100;
 const DONATIONS_SHOWN = 20;
 const MAX_ANSWER_BYTES = 512 * 1024;
 const MAX_FILE_BYTES = 16 * 1024;
@@ -38,6 +43,10 @@ const MAX_FORM_BYTES = 1024;
 const MAX_COMMENT_LENGTH = 300;
 // The transfer program reports at least once a minute.
 const REPORT_STALE_AFTER_MS = 5 * 60_000;
+// Past this wait the shape of the page is sent, and the page once it is known.
+const SLOW_AFTER_MS = 250;
+// Named after its content, so that a browser may keep it for good.
+const FONT_PATH = '/familjen-grotesk-414d5dfe.woff2';
 
 // ---------------------------------------------------------------------------
 // Text. Everything shown comes from somewhere else: the comment of a donor,
@@ -53,12 +62,16 @@ export function escapeHtml(value) {
 
 // Control characters and the ones that cannot be seen or that reorder the
 // text around them would let a comment show something other than what it
-// says. Kept: the two joiners that scripts and emoji need.
-const UNSEEN = /(?:(?![\u200c\u200d])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}])+/gu;
+// says. Kept: the two joiners that scripts and emoji need, and the tags that
+// spell a flag right after the black flag emoji, as the LNURL server keeps
+// them.
+const EMOJI_FLAG = '\\u{1f3f4}[\\u{e0030}-\\u{e0039}\\u{e0061}-\\u{e007a}]{1,6}\\u{e007f}';
+const UNSEEN = '(?:(?![\\u200c\\u200d])[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}])+';
+const TEXT_FILTER = new RegExp('(' + EMOJI_FLAG + ')|' + UNSEEN, 'gu');
 
 export function plainText(value, maxLength = MAX_COMMENT_LENGTH) {
   if (typeof value !== 'string') return '';
-  const cleaned = value.replace(UNSEEN, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = value.replace(TEXT_FILTER, (match, flag) => flag ?? ' ').replace(/\s+/g, ' ').trim();
   const characters = [...cleaned];
   if (characters.length <= maxLength) return cleaned;
   return characters.slice(0, maxLength).join('') + '…';
@@ -79,15 +92,6 @@ const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
 function formatSat(value) {
   return SAT_FORMAT.format(value) + ' sat';
-}
-
-// A time in milliseconds, as a <time> element in UTC.
-function timeHtml(value) {
-  const date = new Date(value);
-  if (!isCount(value) || Number.isNaN(date.getTime())) return '';
-  return (
-    '<time datetime="' + escapeHtml(date.toISOString()) + '">' + escapeHtml(TIME_FORMAT.format(date)) + ' UTC</time>'
-  );
 }
 
 // ---------------------------------------------------------------------------
@@ -373,545 +377,1294 @@ export class PhoenixdReader {
 
   // The last payments received, the newest first.
   async donations() {
-    const body = await this.get('/payments/incoming?limit=' + DONATIONS_SHOWN);
+    const body = await this.get('/payments/incoming?limit=' + PAYMENTS_READ);
     if (!Array.isArray(body)) throw new PhoenixdError('phoenixd sent no payment list');
     return body
       .filter((payment) => isCount(payment?.receivedSat))
-      .slice(0, DONATIONS_SHOWN)
+      .slice(0, PAYMENTS_READ)
       .map((payment) => ({
         at: isCount(payment.completedAt) ? payment.completedAt : payment.createdAt,
         amountSat: payment.receivedSat,
         // LNURL donors leave their comment as the external id, BOLT12 payers
         // as the payer note.
         comment: plainText(payment.externalId) || plainText(payment.payerNote),
-      }));
+      }))
+      .sort((a, b) => b.at - a.at);
+  }
+
+  // The last Lightning payments sent, the newest first: how much and when,
+  // and whether an offer or an invoice was paid. A payment to an offer has no
+  // invoice in the list, and the transfer pays nothing else.
+  async transfers() {
+    const body = await this.get('/payments/outgoing?limit=' + PAYMENTS_READ);
+    if (!Array.isArray(body)) throw new PhoenixdError('phoenixd sent no payment list');
+    return body
+      .filter(
+        (payment) =>
+          payment?.subType === 'lightning' && payment.isPaid === true &&
+          isCount(payment.sent) && isCount(payment.fees) && isCount(payment.createdAt),
+      )
+      .slice(0, PAYMENTS_READ)
+      .map((payment) => {
+        // `sent` counts the fee, in satoshis; `fees` is in millisatoshis.
+        const feeSat = Math.min(payment.sent, Math.floor(payment.fees / 1000));
+        return {
+          at: isCount(payment.completedAt) ? payment.completedAt : payment.createdAt,
+          startedAt: payment.createdAt,
+          amountSat: payment.sent - feeSat,
+          feeSat,
+          toOffer: typeof payment.invoice !== 'string',
+        };
+      })
+      .sort((a, b) => b.at - a.at);
   }
 }
 
 // ---------------------------------------------------------------------------
 // The page.
+//
+// It answers, in this order: did donations arrive and what do they say, does
+// everything work, what left for the wallet. The setting of the transfer, the
+// seed and the zap key come after. On a phone these are three views behind a
+// bar of tabs, on a wide screen one view; both are the same document, and the
+// tabs are links to its parts.
 // ---------------------------------------------------------------------------
 
-const CHANNEL_STATES = { Normal: 'Open', Offline: 'Offline', Syncing: 'Connecting' };
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+const SUMMARY_DAYS = 30;
 
-// Everything the page shows, gathered in one go. A part that could not be
-// read is null and the page says so.
-export async function gather({ config, phoenixd, readFileText = readText, clock = Date.now }) {
-  const [balance, node, donations, settingsText, statusText] = await Promise.all([
-    phoenixd.balance().catch(() => null),
-    phoenixd.node().catch(() => null),
-    phoenixd.donations().catch(() => null),
+// ---------------------------------------------------------------------------
+// The last visit. A cookie holds two times: the end of the visit before this
+// one, and the last time the page was loaded. What came in after the first is
+// new; what came in after the second has not been seen at all and moves in.
+// It carries nothing else, gives no right, and nothing is kept on the device.
+// Lax, so that a link from another address of the device does not hide it.
+// ---------------------------------------------------------------------------
+
+const VISIT_COOKIE = 'lightning_address_seen';
+// Loads closer than this are one visit.
+const VISIT_GAP_MS = 30 * MINUTE_MS;
+const VISIT_MAX_AGE_SECONDS = 400 * 24 * 3600;
+
+// The visit going on, from the last one told: the same one within the gap,
+// else a new one, and what came in after the last load is new.
+function visitAt(told, now) {
+  return { since: now - told.loadedAt > VISIT_GAP_MS ? told.loadedAt : told.since, loadedAt: told.loadedAt };
+}
+
+// `since` is 0 during the first visit: there is no visit before it.
+export function readVisit(cookieHeader, now) {
+  if (typeof cookieHeader !== 'string') return { since: 0, loadedAt: 0 };
+  const pattern = new RegExp('(?:^|;)\\s*' + VISIT_COOKIE + '=(0|[1-9][0-9]{12})\\.([1-9][0-9]{12})\\s*(?:;|$)');
+  const match = pattern.exec(cookieHeader);
+  if (match === null) return { since: 0, loadedAt: 0 };
+  const since = Number(match[1]);
+  const loadedAt = Number(match[2]);
+  // Times ahead of the clock, or in the wrong order, say nothing.
+  if (loadedAt > now || since > loadedAt) return { since: 0, loadedAt: 0 };
+  return visitAt({ since, loadedAt }, now);
+}
+
+function visitCookie(visit, now) {
+  return (
+    VISIT_COOKIE + '=' + visit.since + '.' + now + '; Path=/; Max-Age=' + VISIT_MAX_AGE_SECONDS +
+    '; HttpOnly; SameSite=Lax'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// What the page shows, gathered in one go. A part phoenixd did not send is
+// taken from `memory`, what it said last, with the time it said it; without
+// one it is null, and the page says so.
+// ---------------------------------------------------------------------------
+
+export async function gather({
+  config,
+  phoenixd,
+  readFileText = readText,
+  clock = Date.now,
+  memory = {},
+  visit = { since: 0, loadedAt: 0 },
+}) {
+  const now = clock();
+  const read = async (part) => {
+    try {
+      const value = await phoenixd[part]();
+      memory[part] = { value, at: now };
+      return { value, saidAt: null };
+    } catch {
+      const kept = memory[part];
+      return kept === undefined ? { value: null, saidAt: null } : { value: kept.value, saidAt: kept.at };
+    }
+  };
+  const [balance, node, donations, transfers, settingsText, statusText] = await Promise.all([
+    read('balance'),
+    read('node'),
+    read('donations'),
+    read('transfers'),
     readFileText(config.settingsFile),
     readFileText(config.statusFile),
   ]);
+  const sweep = readSweepStatus(statusText);
+  const answered = balance.value !== null && balance.saidAt === null && node.value !== null && node.saidAt === null;
   return {
-    now: clock(),
+    now,
+    visit,
     identifier: config.identifier,
     expectedChain: config.reportedChain,
-    balance,
-    node,
-    donations,
+    balance: balance.value,
+    node: node.value,
+    // Whether the node answers now, and else when it last did.
+    answered,
+    saidAt: answered ? null : (balance.saidAt ?? node.saidAt),
+    donations: donations.value,
+    donationsSaidAt: donations.saidAt,
+    // Without the list of phoenixd, the one transfer its report names.
+    transfers:
+      transfers.value ??
+      (sweep?.lastTransfer ? [{ ...sweep.lastTransfer, startedAt: sweep.lastTransfer.at, toOffer: true }] : []),
+    transfersKnown: transfers.value !== null,
     thresholdSat: readThreshold(settingsText) ?? config.defaultThresholdSat,
-    sweep: readSweepStatus(statusText),
+    sweep,
   };
 }
 
-function row(label, value, note) {
+// ---------------------------------------------------------------------------
+// Words and numbers.
+// ---------------------------------------------------------------------------
+
+const DAY_FORMAT = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', day: 'numeric', month: 'short' });
+const DAY_AND_YEAR_FORMAT = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'UTC',
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+});
+
+function counted(count, one, several) {
+  return SAT_FORMAT.format(count) + ' ' + (count === 1 ? one : several);
+}
+
+// How long ago, for a page that does not know the time zone of its reader.
+export function agoText(at, now) {
+  const elapsed = now - at;
+  if (elapsed < MINUTE_MS) return 'just now';
+  if (elapsed < HOUR_MS) return Math.floor(elapsed / MINUTE_MS) + ' min ago';
+  if (elapsed < DAY_MS) return Math.floor(elapsed / HOUR_MS) + ' h ago';
+  if (elapsed < 7 * DAY_MS) return counted(Math.floor(elapsed / DAY_MS), 'day', 'days') + ' ago';
+  const date = new Date(at);
+  const sameYear = date.getUTCFullYear() === new Date(now).getUTCFullYear();
+  return (sameYear ? DAY_FORMAT : DAY_AND_YEAR_FORMAT).format(date);
+}
+
+function untilText(at, now) {
+  const left = at - now;
+  if (left < MINUTE_MS) return 'within a minute';
+  if (left < HOUR_MS) return 'in ' + Math.ceil(left / MINUTE_MS) + ' min';
+  return 'in ' + Math.ceil(left / HOUR_MS) + ' h';
+}
+
+// A time in milliseconds, as a <time> element: how long ago, and the date in
+// UTC for whoever points at it.
+function timeHtml(at, now, text = agoText(at, now)) {
+  const date = new Date(at);
+  if (!isCount(at) || Number.isNaN(date.getTime())) return '';
   return (
-    '<div class="row"><dt>' + label + '</dt><dd class="value">' + value + '</dd>' +
-    (note ? '<dd class="note">' + note + '</dd>' : '') + '</div>'
+    '<time datetime="' + escapeHtml(date.toISOString()) + '" title="' + escapeHtml(TIME_FORMAT.format(date)) +
+    ' UTC">' + escapeHtml(text) + '</time>'
   );
 }
 
-const GAUGE_TICKS = 50;
-const LONG_BALANCE_SAT = 100_000_000;
+// The drawings of the page, 24 units wide, in the colour of the text.
+export const ICONS = Object.fromEntries(
+  Object.entries({
+    bolt: 'M13 3 5 13.5h6L10 21l9-11h-6.5z',
+    send: 'M7 17 17 7M9 7h8v8',
+    node: 'M3 12h4l3-7 4 14 3-7h4',
+    refresh: 'M20 12a8 8 0 1 1-2.3-5.7L20 8.6M20 4v4.6h-4.6',
+    alert: 'M12 7.5v5.5M12 16.6v.1M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z',
+    more: 'm7 10 5 5 5-5',
+  }).map(([name, path]) => [
+    name,
+    '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>',
+  ]),
+);
 
-// How far the balance is from the threshold that sends it, as a ruler of
-// ticks: a drawing of two numbers the page already gives in words. Only
-// while the transfer is on: off, the balance is not on its way anywhere.
-function gaugeSection(model) {
-  if (transferState(model).problem) return '';
-  const thresholdSat = model.sweep.thresholdSat ?? model.thresholdSat;
-  const { balanceSat } = model.balance;
-  // Full once the threshold is reached, and never before.
-  const reached = balanceSat >= thresholdSat;
-  const ticks = reached
-    ? GAUGE_TICKS
-    : Math.min(GAUGE_TICKS - 1, Math.floor((balanceSat / thresholdSat) * GAUGE_TICKS));
-  const threshold = escapeHtml(formatSat(thresholdSat));
+const hidden = (text) => '<span class="hidden">' + text + '</span>';
+
+const sumOf = (donations) => donations.reduce((sum, donation) => sum + donation.amountSat, 0);
+
+// A number that changed since the page was last loaded rolls from what it was
+// to what it is, by the digits that changed. Without motion, and read aloud,
+// there is only what it is.
+function rollHtml(now, was) {
+  if (was === null || was === now) return escapeHtml(now);
+  const least = Math.min(now.length, was.length);
+  let head = 0;
+  while (head < least && now[head] === was[head]) head += 1;
+  let tail = 0;
+  while (tail < least - head && now.at(-1 - tail) === was.at(-1 - tail)) tail += 1;
+  const changed = (text) => escapeHtml(text.slice(head, text.length - tail));
   return (
-    '<div class="gauge" aria-hidden="true">' +
-    '<span class="on"></span>'.repeat(ticks) + '<span></span>'.repeat(GAUGE_TICKS - ticks) +
-    '</div><p class="scale">' +
-    (reached ? 'Threshold of ' + threshold + ' reached' : 'Next transfer at ' + threshold) + '</p>'
+    escapeHtml(now.slice(0, head)) + '<span class="roll"><span class="is">' + changed(now) +
+    '</span><span class="was" aria-hidden="true">' + changed(was) + '</span></span>' +
+    escapeHtml(now.slice(now.length - tail))
   );
 }
 
-function balanceSection(model) {
-  const { balance, node } = model;
-  if (balance === null || node === null) {
-    return (
-      '<section class="node" aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
-      '<p class="notice problem" role="status">The node did not answer. It may still be starting: ' +
-      'reload this page in a minute.</p></section>'
-    );
-  }
-  const open = node.channels.filter((channel) => channel.state === 'Normal');
-  const inboundSat = open.reduce((sum, channel) => sum + channel.inboundSat, 0);
-  const states = node.channels.map((channel) => CHANNEL_STATES[channel.state] ?? channel.state);
-  const rows = [
-    row(
-      'Fee credit',
-      escapeHtml(formatSat(balance.feeCreditSat)),
-      'Held by ACINQ to pay for the next channel. It cannot be withdrawn.',
-    ),
-  ];
-  if (node.channels.length === 0) {
-    rows.push(
-      row(
-        'Channel',
-        'None yet',
-        'Donations add to the fee credit until it covers the cost of the first channel.',
-      ),
-    );
-  } else {
-    rows.push(row('Can still receive', escapeHtml(formatSat(inboundSat))));
-    rows.push(row('Channel', escapeHtml(states.join(', '))));
-  }
-  const wrongChain =
-    node.chain === model.expectedChain
-      ? ''
-      : '<p class="notice problem" role="status">The node runs on ' + escapeHtml(node.chain) +
-        ', not on ' + escapeHtml(model.expectedChain) + '.</p>';
-  // A balance of nine digits or more is set smaller, to stay on one line.
-  const amountClass = balance.balanceSat >= LONG_BALANCE_SAT ? 'amount long' : 'amount';
-  return (
-    '<section class="node" aria-labelledby="balance-title"><h2 id="balance-title" class="hidden">Balance</h2>' +
-    wrongChain +
-    '<div class="reading"><p class="balance"><span class="' + amountClass + '">' + escapeHtml(formatSat(balance.balanceSat)) +
-    '</span> <span class="unit">spendable</span></p>' + gaugeSection(model) + '</div>' +
-    '<dl class="rows">' + rows.join('') + '</dl></section>'
-  );
-}
+// ---------------------------------------------------------------------------
+// The state of the transfer and of the node, in words.
+// ---------------------------------------------------------------------------
 
-// One sentence on what the transfer is doing, and whether it is a problem.
+// `kind` is one of on, busy, failed, off and unknown; all but the first two
+// need a look. `headline` is the state, `note` what follows from it, both as
+// HTML.
 function transferState(model) {
-  const { sweep, now } = model;
+  const { sweep, now, transfers } = model;
   if (sweep === null) {
-    return { problem: true, text: 'The transfer service has not reported yet.' };
+    return {
+      kind: 'unknown',
+      headline: 'The transfer is not reporting',
+      note: 'The transfer service has not reported yet.',
+    };
   }
   if (now - sweep.updatedAt > REPORT_STALE_AFTER_MS) {
     return {
-      problem: true,
-      html: 'The transfer service has not reported since ' + timeHtml(sweep.updatedAt) + '.',
+      kind: 'unknown',
+      headline: 'The transfer is not reporting',
+      note: 'The last report of the transfer service came ' + timeHtml(sweep.updatedAt, now) + '.',
     };
   }
-  const threshold = escapeHtml(formatSat(sweep.thresholdSat ?? model.thresholdSat));
+  const usedSat = sweep.thresholdSat ?? model.thresholdSat;
+  const off = (note) => ({ kind: 'off', needsOffer: true, headline: 'The transfer is off', note });
   switch (sweep.state) {
     case 'no-offer':
-      return {
-        problem: true,
-        needsOffer: true,
-        text: 'Off: no offer file yet. Nothing is sent until the offer of your wallet is in place.',
-      };
+      return off('There is no offer file yet. Nothing is sent until the offer of your wallet is in place.');
     case 'invalid-offer':
-      return {
-        problem: true,
-        needsOffer: true,
-        text: 'Off: the offer file does not hold a BOLT12 offer. Nothing is sent.',
-      };
+      return off('The offer file does not hold a BOLT12 offer. Nothing is sent.');
     // The offer phoenixd prints for the node, or one it made: what is sent
     // to it comes back to the node.
     case 'own-offer':
-      return {
-        problem: true,
-        needsOffer: true,
-        text: 'Off: the offer file holds an offer of the node itself, not the offer of your wallet. Nothing is sent.',
-      };
+      return off('The offer file holds an offer of the node itself, not the offer of your wallet. Nothing is sent.');
     case 'no-password':
     case 'wrong-chain':
     case 'phoenixd-unreachable':
-      return { problem: true, text: 'The transfer service cannot reach the node. Nothing is sent.' };
-    case 'no-channel':
-      return { problem: false, text: 'On. Waiting for a channel that can send.' };
+      return {
+        kind: 'unknown',
+        headline: 'The transfer is stopped',
+        note: 'The transfer service cannot reach the node. Nothing is sent.',
+      };
+    case 'retry-later':
+    case 'failed': {
+      const next = untilText(sweep.nextAttemptAt, now);
+      return {
+        kind: 'failed',
+        next,
+        headline: 'The last transfer failed',
+        note:
+          'Next try ' + (sweep.nextAttemptAt > now ? timeHtml(sweep.nextAttemptAt, now, next) : next) +
+          '. The balance stays in the node.',
+      };
+    }
     case 'starting':
     case 'sending':
     case 'payment-pending':
-      return { problem: false, text: 'On. A transfer is on its way.' };
-    case 'retry-later':
-    case 'failed':
       return {
-        problem: true,
-        html:
-          'The last transfer failed. Next try' +
-          (sweep.nextAttemptAt > now ? ' after ' + timeHtml(sweep.nextAttemptAt) : ' within a minute') + '.',
+        kind: 'busy',
+        next: 'on its way to your wallet',
+        headline: 'A transfer is on its way',
+        note: 'The whole balance goes to your wallet.',
+      };
+    case 'no-channel':
+      return {
+        kind: 'busy',
+        next: 'waiting for a channel',
+        headline: 'The transfer is waiting',
+        note: 'No channel can send yet.',
       };
     case 'below-threshold':
     case 'sent':
-      return { problem: false, html: 'On. The balance is sent once it reaches ' + threshold + '.' };
+      return {
+        kind: 'on',
+        headline: sentHeadline(transfers, model),
+        note:
+          usedSat === model.thresholdSat
+            ? 'The balance is sent once it reaches ' + escapeHtml(formatSat(usedSat)) + '.'
+            : 'The threshold goes to ' + escapeHtml(formatSat(model.thresholdSat)) + ' within a minute.',
+      };
     default:
-      return { problem: true, text: 'The transfer service reports a state this page does not know.' };
+      return {
+        kind: 'unknown',
+        headline: 'The transfer is not reporting',
+        note: 'The transfer service reports a state this page does not know.',
+      };
   }
+}
+
+// What left for the wallet: over the last days when the list tells, else the
+// last transfer alone.
+function sentHeadline(transfers, { now, transfersKnown }) {
+  const sent = transfers.filter((transfer) => transfer.toOffer);
+  if (sent.length === 0) return 'Nothing sent yet';
+  const recent = sent.filter((transfer) => now - transfer.at < SUMMARY_DAYS * DAY_MS);
+  const complete = transfersKnown && transfers.length < PAYMENTS_READ;
+  if (recent.length > 0 && complete) {
+    const total = recent.reduce((sum, transfer) => sum + transfer.amountSat, 0);
+    return escapeHtml(formatSat(total)) + ' sent in ' + SUMMARY_DAYS + ' days';
+  }
+  return escapeHtml(formatSat(sent[0].amountSat)) + ' sent ' + timeHtml(sent[0].at, now);
+}
+
+const CHANNEL_STATES = { Normal: 'Open', Offline: 'Offline', Syncing: 'Connecting' };
+
+// Whether donations can arrive. `ready` is the one state that needs nothing.
+function nodeState(model) {
+  const { node, balance, now } = model;
+  if (!model.answered) {
+    return {
+      kind: 'problem',
+      word: 'Not answering',
+      headline: 'The node is not answering',
+      note:
+        model.saidAt === null
+          ? 'It may still be starting. Refresh this page in a minute.'
+          : 'It last answered ' + (now - model.saidAt < MINUTE_MS ? 'less than a minute ago' : timeHtml(model.saidAt, now)) + '.',
+    };
+  }
+  if (node.chain !== model.expectedChain) {
+    return {
+      kind: 'problem',
+      word: 'Wrong network',
+      headline: 'Wrong network',
+      note: 'The node runs on ' + escapeHtml(node.chain) + ', not on ' + escapeHtml(model.expectedChain) + '.',
+    };
+  }
+  if (node.channels.length === 0) {
+    return {
+      kind: 'waiting',
+      word: 'No channel yet',
+      headline: 'No channel yet',
+      note: 'Donations add to the fee credit until it covers the cost of the first channel.',
+    };
+  }
+  const open = node.channels.filter((channel) => channel.state === 'Normal');
+  if (open.length === 0) {
+    const connecting = node.channels.some((channel) => channel.state === 'Syncing');
+    const offline = node.channels.every((channel) => channel.state === 'Offline');
+    const word = connecting ? 'Connecting' : offline ? 'Offline' : 'Not receiving';
+    return {
+      kind: connecting ? 'waiting' : 'problem',
+      word,
+      headline: connecting ? 'The channel is connecting' : offline ? 'The channel is offline' : 'No open channel',
+      note: 'Donations cannot arrive until it is open.',
+    };
+  }
+  const inboundSat = open.reduce((sum, channel) => sum + channel.inboundSat, 0);
+  return {
+    kind: 'ready',
+    word: 'Ready',
+    headline: escapeHtml(formatSat(inboundSat)) + ' can still come in',
+    note: open.length === 1 ? 'The channel is open.' : counted(open.length, 'channel is', 'channels are') + ' open.',
+    inboundSat,
+    balanceSat: balance.balanceSat,
+  };
+}
+
+// The one line that says whether everything works, and where to look if not.
+function overallState(nodeNow, transferNow) {
+  if (nodeNow.kind === 'problem') return { word: nodeNow.word, href: '#node', problem: true };
+  if (transferNow.kind === 'failed') return { word: 'Transfer failed', href: '#transfer', problem: true };
+  if (transferNow.kind === 'off') return { word: 'Transfer off', href: '#transfer', problem: true };
+  if (transferNow.kind === 'unknown') return { word: 'Transfer stopped', href: '#transfer', problem: true };
+  return { word: nodeNow.word, href: '#node', problem: false, waiting: nodeNow.kind === 'waiting' };
+}
+
+// ---------------------------------------------------------------------------
+// The strip: the balance drawn as the donations it is made of, the oldest on
+// the left, and the room left before the next transfer. A transfer is drawn
+// the same way, as the donations it carried. Widths are classes of the
+// stylesheet, in hundredths: the page holds no inline style.
+// ---------------------------------------------------------------------------
+
+const STRIP_PARTS = 14;
+
+const widthClass = (part, whole) => 'w' + Math.min(100, Math.max(1, Math.round((part / whole) * 100)));
+
+// The donations that make up an amount, the newest first in `donations` and
+// the oldest first in the answer. What no known donation explains, and what
+// would not fit, is one part of its own.
+export function partsOf(amountSat, donations) {
+  const parts = [];
+  let left = amountSat;
+  for (const [index, donation] of donations.entries()) {
+    if (left <= 0 || parts.length === STRIP_PARTS) break;
+    const sat = Math.min(left, donation.amountSat);
+    if (sat > 0) parts.push({ sat, index, donation });
+    left -= sat;
+  }
+  if (left > 0) parts.push({ sat: left, index: null, donation: null });
+  return parts.reverse();
+}
+
+function stripHtml(parts, wholeSat, { labels = false, isFresh = () => false, name = 'strip' } = {}) {
+  const filled = parts.reduce((sum, part) => sum + part.sat, 0);
+  const whole = Math.max(wholeSat, filled, 1);
+  return (
+    '<div class="' + name + '" aria-hidden="true">' +
+    parts
+      .map(
+        (part) =>
+          '<span class="part ' + widthClass(part.sat, whole) +
+          (part.donation === null ? ' other' : '') +
+          (labels && part.index !== null ? ' p' + part.index : '') +
+          (part.donation !== null && isFresh(part.donation) ? ' fresh' : '') + '">' +
+          (labels ? '<b>' + escapeHtml(SAT_FORMAT.format(part.sat)) + '</b>' : '') + '</span>',
+      )
+      .join('') +
+    (whole > filled ? '<span class="rest ' + widthClass(whole - filled, whole) + '"></span>' : '') +
+    '</div>'
+  );
+}
+
+// The balance, the strip and what happens next. Neither strip nor next while
+// the transfer is off: the balance is not on its way anywhere.
+function chargeHtml(model, transferNow) {
+  const { balance, sweep } = model;
+  if (balance === null) return '';
+  const draw = (sat, wholeSat, name) =>
+    stripHtml(partsOf(sat, model.donations ?? []), wholeSat, {
+      labels: true,
+      isFresh: (donation) => isFresh(donation, model),
+      name,
+    });
+  const level = (sat, unit, next) =>
+    '<p class="level"><span><span class="amount">' + sat + '</span> <span class="unit">' + unit + '</span></span>' +
+    (next ? ' <span class="next">' + next + '</span>' : '') + '</p></div>';
+  const open = '<div class="charge' + (model.answered ? '' : ' stale') + '">';
+  // Before the first channel nothing is in the node: what came in is held as
+  // fee credit, and the page says so rather than a balance of zero.
+  const { feeCreditSat } = balance;
+  if (model.node?.channels.length === 0 && balance.balanceSat === 0 && feeCreditSat > 0) {
+    return (
+      open + draw(feeCreditSat, feeCreditSat, 'strip held') +
+      level(escapeHtml(formatSat(feeCreditSat)), 'held as fee credit', 'until the first channel opens')
+    );
+  }
+  const thresholdSat = sweep?.thresholdSat ?? model.thresholdSat;
+  const drawn = ['on', 'busy', 'failed'].includes(transferNow.kind);
+  const reached = balance.balanceSat >= thresholdSat;
+  const threshold = escapeHtml(formatSat(thresholdSat));
+  const next =
+    transferNow.kind === 'on'
+      ? reached
+        ? 'threshold of ' + threshold + ' reached'
+        : 'next transfer at ' + threshold
+      : transferNow.kind === 'failed'
+        ? 'next try ' + transferNow.next
+        : (transferNow.next ?? '');
+  // What it was at the last load, unless a transfer has left since.
+  const wasSat = model.transfers.some((transfer) => isFresh(transfer, model))
+    ? balance.balanceSat
+    : balance.balanceSat - sumOf((model.donations ?? []).filter((donation) => isFresh(donation, model)));
+  return (
+    open + (drawn ? draw(balance.balanceSat, thresholdSat, 'strip') : '') +
+    // A node that does not answer promises nothing about what is next.
+    level(rollHtml(formatSat(balance.balanceSat), wasSat < 0 ? null : formatSat(wasSat)), 'in the node', model.answered ? next : '')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The donations, and between them the transfers that carried them away.
+// ---------------------------------------------------------------------------
+
+const isNew = (donation, { visit }) => visit.since > 0 && donation.at > visit.since;
+const isFresh = (item, { visit }) => visit.loadedAt > 0 && item.at > visit.loadedAt;
+// No donation to list: none came yet, or they are not known.
+const isBare = ({ donations }) => donations === null || donations.length === 0;
+
+// What came in, in one sentence: since the last visit, or over the last days
+// for someone who was never here.
+function newsHtml(model, nodeNow) {
+  const { donations, visit, now } = model;
+  const say = (headline, note, after = '') =>
+    '<div class="news"><h2 id="news">' + headline + '</h2><p>' + note + '</p>' + after + '</div>';
+  const again = '<p><a class="button" href="/">' + ICONS.refresh + 'Refresh</a></p>';
+  if (!model.answered) return say(nodeNow.headline, nodeNow.note, again);
+  if (donations === null) {
+    return say('Donations did not load', 'The node answers, but did not send its payments.', again);
+  }
+  if (donations.length === 0) {
+    return say('No donations yet', 'The first one shows up here, with its message.');
+  }
+  const summary = (list, one, several) => {
+    const seen = list.filter((donation) => !isFresh(donation, model));
+    const was = (text) => (seen.length === 0 ? null : text);
+    return (
+      rollHtml(SAT_FORMAT.format(list.length), was(SAT_FORMAT.format(seen.length))) + ' ' +
+      (list.length === 1 ? one : several) + hidden(',') + ' <span class="total">' +
+      rollHtml(formatSat(sumOf(list)), was(formatSat(sumOf(seen)))) + '</span>'
+    );
+  };
+  if (visit.since > 0) {
+    const fresh = donations.filter((donation) => isNew(donation, model));
+    const since = 'since your last visit, ' + timeHtml(visit.since, now);
+    return fresh.length === 0
+      ? say('No new donations', since)
+      : say(summary(fresh, 'new donation', 'new donations'), since);
+  }
+  const recent = donations.filter((donation) => now - donation.at < SUMMARY_DAYS * DAY_MS);
+  if (recent.length === 0) {
+    return say(summary(donations.slice(0, 1), 'donation', 'donations'), 'the last one, ' + timeHtml(donations[0].at, now));
+  }
+  return say(
+    summary(recent, 'donation', 'donations'),
+    recent.length === PAYMENTS_READ
+      ? 'the latest ones, since ' + timeHtml(recent.at(-1).at, now)
+      : 'in the last ' + SUMMARY_DAYS + ' days',
+  );
+}
+
+// French puts a space before these signs, and after an opening quote: a line
+// does not break there.
+function typeset(text) {
+  return text.replace(/ (?=[!?:;\u00bb])/g, '\u00a0').replace(/\u00ab /g, '\u00ab\u00a0');
+}
+
+function donationRow(donation, index, model) {
+  const fresh = isFresh(donation, model) ? ' fresh' : '';
+  const isNewOne = isNew(donation, model);
+  return (
+    '<li class="gift g' + index + (isNewOne ? ' new' : '') + fresh + '"><div class="line">' +
+    '<p class="sum">' + (isNewOne ? hidden('New: ') : '') + '<b>' + escapeHtml(SAT_FORMAT.format(donation.amountSat)) +
+    '</b>' + hidden(' sat') + '</p>' +
+    (donation.comment
+      ? '<p class="said" dir="auto"><q>' + escapeHtml(typeset(donation.comment)) + '</q></p>'
+      : '<p class="said none"><span>No message</span></p>') +
+    '<p class="when">' + timeHtml(donation.at, model.now) + '</p></div></li>'
+  );
+}
+
+function transferRow(transfer, carried, model) {
+  const totalSat = transfer.amountSat + transfer.feeSat;
+  return (
+    '<li class="sent' + (isFresh(transfer, model) ? ' fresh' : '') + '"><div class="line">' +
+    stripHtml(partsOf(totalSat, carried), totalSat, { name: 'strip small' }) +
+    '<p class="said"><b>' + escapeHtml(formatSat(transfer.amountSat)) + '</b> ' +
+    (transfer.toOffer ? 'sent<span class="to"> to your wallet</span>' : 'paid<span class="to"> to an invoice</span>') +
+    '<span class="fee">, fee ' + escapeHtml(formatSat(transfer.feeSat)) + '</span></p>' +
+    '<p class="when">' + timeHtml(transfer.at, model.now) + '</p></div></li>'
+  );
+}
+
+// Donations and transfers in one list, the newest first. A transfer comes
+// right before the donations it carried.
+export function feedOf(donations, transfers) {
+  const feed = [];
+  let next = 0;
+  const outgoing = [...transfers].sort((a, b) => b.startedAt - a.startedAt);
+  outgoing.forEach((transfer, position) => {
+    while (next < donations.length && donations[next].at > transfer.startedAt) {
+      feed.push({ donation: donations[next], index: next });
+      next += 1;
+    }
+    const before = outgoing[position + 1]?.startedAt ?? -Infinity;
+    const carried = donations.slice(next).filter((donation) => donation.at > before);
+    feed.push({ transfer, carried });
+  });
+  for (; next < donations.length; next += 1) feed.push({ donation: donations[next], index: next });
+  return feed;
+}
+
+function feedHtml(model) {
+  const { donations } = model;
+  // The region already says why there is no list.
+  if (isBare(model)) return '<div class="ghosts" aria-hidden="true"><i></i><i></i><i></i></div>';
+  const feed = feedOf(donations, model.transfers);
+  // Transfers older than the oldest donation carried donations the page does
+  // not know.
+  while (feed.at(-1).transfer) feed.pop();
+  const rows = [];
+  let shown = 0;
+  let cut = null;
+  for (const item of feed) {
+    if (cut === null && shown === DONATIONS_SHOWN && !item.transfer) cut = rows.length;
+    rows.push(item.transfer ? transferRow(item.transfer, item.carried, model) : donationRow(item.donation, item.index, model));
+    if (!item.transfer) shown += 1;
+  }
+  const older = donations.length - DONATIONS_SHOWN;
+  return (
+    // When the node does not answer at all, the region says it.
+    (model.donationsSaidAt === null || !model.answered
+      ? ''
+      : '<p class="notice">' + ICONS.alert + '<span>The node did not send its payments. These are from ' +
+        timeHtml(model.donationsSaidAt, model.now) + '.</span></p>') +
+    '<p class="columns" aria-hidden="true"><span>sat</span><span>message</span><span>received</span></p>' +
+    '<ol class="feed">' + rows.slice(0, cut ?? rows.length).join('') + '</ol>' +
+    (cut === null
+      ? ''
+      : '<details class="older"><summary><span><span class="closed">Show</span> <span class="opened">Hide</span> ' +
+        counted(older, 'older donation', 'older donations') + '</span>' +
+        ICONS.more + '</summary><ol class="feed">' + rows.slice(cut).join('') + '</ol></details>')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// The transfer and the node.
+// ---------------------------------------------------------------------------
+
+function fact(label, value, note) {
+  return (
+    '<div><dt>' + label + '</dt><dd>' + value + '</dd>' + (note ? '<dd class="note">' + note + '</dd>' : '') + '</div>'
+  );
 }
 
 // Where the destination of the transfer is set: a file, by hand. The page
 // has no field for it, on purpose.
 const OFFER_HELP =
-  '<p>To turn it on, open Settings, Advanced settings, Terminal in umbrelOS, choose umbrelOS, ' +
+  '<div class="help"><p>To turn it on, open Settings, Advanced settings, Terminal in umbrelOS, choose umbrelOS, ' +
   'and write the BOLT12 offer of your wallet (it starts with lno1) to this file:</p>' +
-  '<pre><code>~/umbrel/app-data/pandul-lightning-address/data/sweep/offer</code></pre>';
+  '<pre><code>~/umbrel/app-data/pandul-lightning-address/data/sweep/offer</code></pre></div>';
 
-function transferSection(model, form) {
-  const { sweep } = model;
-  const state = transferState(model);
-  const rows = [];
+function transferHtml(model, transferNow, form) {
+  const { sweep, now, transfers } = model;
+  const facts = [];
   // The two ends of the offer name a destination only while it is one.
   if (sweep?.offerHint) {
-    rows.push(row(state.needsOffer ? 'Offer in the file' : 'Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'));
+    facts.push(
+      fact(transferNow.needsOffer ? 'Offer in the file' : 'Sends to', '<code>' + escapeHtml(sweep.offerHint) + '</code>'),
+    );
   }
-  rows.push(
-    row(
-      'Last transfer',
-      sweep?.lastTransfer
-        ? escapeHtml(formatSat(sweep.lastTransfer.amountSat))
-        : 'None yet',
-      sweep?.lastTransfer
-        ? timeHtml(sweep.lastTransfer.at) + ', fee ' + escapeHtml(formatSat(sweep.lastTransfer.feeSat))
-        : '',
-    ),
-  );
   if (sweep?.lastFailure) {
-    rows.push(
-      row(
+    facts.push(
+      fact(
         'Last failure',
-        timeHtml(sweep.lastFailure.at),
-        sweep.lastFailure.reason ? escapeHtml(sweep.lastFailure.reason) : '',
+        timeHtml(sweep.lastFailure.at, now),
+        sweep.lastFailure.reason ? escapeHtml(sweep.lastFailure.reason.replace(/[^.!?]$/, '$&.')) : '',
       ),
     );
   }
-
+  const latest = feedOf(model.donations ?? [], transfers)
+    .filter((item) => item.transfer)
+    .slice(0, 5);
   const describedBy = 'threshold-help' + (form.error ? ' threshold-error' : '');
-  const pending =
-    form.saved && sweep?.thresholdSat !== model.thresholdSat ? ' In use within a minute.' : '';
   return (
-    '<section id="transfer" class="panel" aria-labelledby="transfer-title">' +
+    '<section id="transfer" class="view" aria-labelledby="transfer-title"><div class="region">' +
     '<h2 id="transfer-title">Automatic transfer</h2>' +
-    '<p class="' + (state.problem ? 'notice problem' : 'state') + '">' +
-    (state.html ?? escapeHtml(state.text)) + '</p>' +
-    (state.needsOffer ? OFFER_HELP : '') +
-    '<dl class="rows">' + rows.join('') + '</dl>' +
+    '<p class="headline">' + transferNow.headline + '</p><p class="note">' + transferNow.note + '</p></div>' +
+    '<div class="body">' +
+    (transferNow.needsOffer ? OFFER_HELP : '') +
     '<form method="post" action="/threshold" novalidate>' +
     '<input type="hidden" name="token" value="' + escapeHtml(form.token) + '">' +
     '<label for="threshold">Send when the balance reaches</label>' +
-    '<div class="field">' +
-    '<span class="input"><input id="threshold" name="thresholdSat" type="text" inputmode="numeric" ' +
-    'autocomplete="off" maxlength="9" required value="' + escapeHtml(form.value) + '" ' +
+    '<div class="field"><span class="input"><input id="threshold" name="thresholdSat" type="text" inputmode="numeric" ' +
+    'autocomplete="off" enterkeyhint="done" maxlength="9" required value="' + escapeHtml(form.value) + '" ' +
     'aria-describedby="' + describedBy + '"' +
-    (form.error ? ' aria-invalid="true" autofocus' : '') + '> <span class="suffix">sat</span></span>' +
-    '<button type="submit">Save threshold</button></div>' +
-    (form.error ? '<p id="threshold-error" class="error" role="alert">' + escapeHtml(form.error) + '</p>' : '') +
-    (form.saved ? '<p class="saved" role="status">Threshold saved.' + pending + '</p>' : '') +
-    // The error already gives the bounds: the help does not say them twice.
-    '<p id="threshold-help" class="help">' +
+    (form.error ? ' aria-invalid="true" autofocus' : '') + '><span class="suffix" aria-hidden="true">sat</span></span>' +
+    '<button type="submit">Save</button></div>' +
     (form.error
+      ? '<p id="threshold-error" class="error" role="alert">' + escapeHtml(form.error) + '</p>'
+      : '') +
+    (form.saved ? '<p class="saved" role="status">Threshold saved.</p>' : '') +
+    // The answer to the form takes the place of the bounds: the error says
+    // them already, and what was just saved is within them.
+    '<p id="threshold-help" class="hint">' +
+    (form.error || form.saved
       ? ''
       : 'Between ' + escapeHtml(SAT_FORMAT.format(THRESHOLD_MIN_SAT)) + ' and ' +
         escapeHtml(formatSat(THRESHOLD_MAX_SAT)) + '. ') +
-    'Each transfer costs 4 sat plus 0.4%.</p>' +
-    '</form></section>'
+    'Each transfer costs 4 sat plus 0.4%.</p></form>' +
+    (facts.length ? '<dl class="facts">' + facts.join('') + '</dl>' : '') +
+    (latest.length
+      ? '<div class="latest"><h3>Last transfers</h3><ol class="feed">' +
+        latest.map((item) => transferRow(item.transfer, item.carried, model)).join('') + '</ol></div>'
+      : '') +
+    '</div></section>'
   );
 }
 
-function donationsSection(model) {
-  const { donations } = model;
-  const title = '<section class="panel list" aria-labelledby="donations-title"><h2 id="donations-title">Last donations</h2>';
-  if (donations === null) {
-    return title + '<p class="notice problem">The node did not send its payments.</p></section>';
+// Two things read elsewhere, rarely: the page says where and shows neither.
+const SEED_HELP =
+  '<details class="fold"><summary><span>Back up the seed</span>' + ICONS.more + '</summary>' +
+  '<p>This page never shows the 12 words of the node. To read them, open Settings, Advanced settings, ' +
+  'Terminal in umbrelOS, choose App, then Lightning Address, and run:</p>' +
+  '<pre><code>cat /phoenix/.phoenix/seed.dat</code></pre></details>';
+const ZAP_KEY_HELP =
+  '<details class="fold"><summary><span>Find the zap key</span>' + ICONS.more + '</summary>' +
+  '<p>The public key that signs the zap receipts is in the logs. Open Settings, Troubleshoot, App, ' +
+  'Lightning Address in umbrelOS and look for the line with:</p>' +
+  '<pre><code>nostr-enabled</code></pre></details>';
+
+function nodeHtml(model, nodeNow) {
+  const { node, balance } = model;
+  const facts = [];
+  if (balance !== null) {
+    facts.push(
+      fact(
+        'Fee credit',
+        escapeHtml(formatSat(balance.feeCreditSat)),
+        'Held by ACINQ to pay for the next channel. It cannot be withdrawn.',
+      ),
+    );
   }
-  if (donations.length === 0) return title + '<p class="state">No donations yet.</p></section>';
-  const rows = donations.map(
-    (donation) =>
-      '<tr role="row"><td role="cell" class="when">' + timeHtml(donation.at) + '</td>' +
-      '<td role="cell" class="sat">' + escapeHtml(formatSat(donation.amountSat)) + '</td>' +
-      '<td role="cell" class="comment" dir="auto">' +
-      (donation.comment ? escapeHtml(donation.comment) : '<span class="hidden">No comment</span>') +
-      '</td></tr>',
-  );
+  if (node !== null) {
+    if (node.channels.length > 0) {
+      const states = model.answered ? node.channels.map((channel) => CHANNEL_STATES[channel.state] ?? channel.state) : ['Unknown'];
+      facts.push(fact(states.length === 1 ? 'Channel' : 'Channels', escapeHtml(states.join(', '))));
+    }
+    facts.push(fact('Software', 'phoenixd ' + escapeHtml(node.version) + ' on ' + escapeHtml(node.chain)));
+  }
+  const room =
+    nodeNow.kind === 'ready'
+      ? stripHtml(
+          nodeNow.balanceSat > 0 ? [{ sat: nodeNow.balanceSat, index: null, donation: {} }] : [],
+          nodeNow.balanceSat + nodeNow.inboundSat,
+        ) + '<p class="level"><span>' + escapeHtml(formatSat(nodeNow.balanceSat)) + ' in the node</span></p>'
+      : '';
   return (
-    title +
-    '<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Received</th>' +
-    '<th role="columnheader" scope="col" class="sat">Amount</th>' +
-    '<th role="columnheader" scope="col">Comment</th></tr></thead>' +
-    '<tbody role="rowgroup">' + rows.join('') + '</tbody></table></section>'
+    '<section id="node" class="view" aria-labelledby="node-title"><div class="region">' +
+    '<h2 id="node-title">Node</h2>' +
+    '<p class="headline">' + nodeNow.headline + '</p><p class="note">' + nodeNow.note + '</p>' + room + '</div>' +
+    '<div class="body">' +
+    (facts.length ? '<dl class="facts' + (model.answered ? '' : ' stale') + '">' + facts.join('') + '</dl>' : '') +
+    SEED_HELP + ZAP_KEY_HELP + '</div></section>'
   );
 }
 
-const SEED_SECTION =
-  '<section class="panel aside" aria-labelledby="seed-title"><h2 id="seed-title">Seed backup</h2>' +
-  '<p>The 12 words of the node are not shown on this page. To read them, open Settings, ' +
-  'Advanced settings, Terminal in umbrelOS, choose App, then Lightning Address, and run:</p>' +
-  '<pre><code>cat /phoenix/.phoenix/seed.dat</code></pre></section>';
+// ---------------------------------------------------------------------------
+// The document.
+// ---------------------------------------------------------------------------
 
-function document(title, body) {
+function headHtml(title) {
   return (
     '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
-    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">' +
     '<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">' +
-    // The bar of a phone browser takes the colour of the band under it.
-    '<meta name="theme-color" content="#111111">' +
+    // The bar of a phone browser takes the colour of the region under it.
+    '<meta name="theme-color" content="#ffd11b" media="(prefers-color-scheme: light)">' +
+    '<meta name="theme-color" content="#2b1f05" media="(prefers-color-scheme: dark)">' +
     '<title>' + escapeHtml(title) + '</title>' +
     '<link rel="icon" href="/icon.svg" type="image/svg+xml">' +
-    '<link rel="stylesheet" href="/style.css"></head><body><main>' + body + '</main></body></html>'
+    '<link rel="preload" href="' + FONT_PATH + '" as="font" type="font/woff2" crossorigin>' +
+    '<link rel="stylesheet" href="/style.css"></head>'
+  );
+}
+
+function topHtml(identifier, state) {
+  return (
+    '<header class="top"><h1 translate="no">' + escapeHtml(identifier) + '</h1>' +
+    (state === null
+      ? ''
+      : '<a class="state' + (state.problem ? ' problem' : state.waiting ? ' waiting' : '') + '" href="' + state.href +
+        '">' + (state.problem ? ICONS.alert : '<i></i>') + state.word + '</a>') +
+    '<a class="refresh" href="/">' + ICONS.refresh + '<span>Refresh</span></a></header>'
+  );
+}
+
+const TABS = [
+  ['donations', 'bolt', 'Donations'],
+  ['transfer', 'send', 'Transfer'],
+  ['node', 'node', 'Node'],
+];
+
+function tabHtml(id, icon, label, more = '</span>', href = '') {
+  return '<a' + href + ' class="to-' + id + '">' + ICONS[icon] + '<span>' + label + more + '</a>';
+}
+
+function tabsHtml(nodeNow, transferNow) {
+  const look = {
+    transfer: ['off', 'failed', 'unknown'].includes(transferNow.kind),
+    node: nodeNow.kind === 'problem',
+  };
+  return (
+    '<nav class="tabs" aria-label="Views">' +
+    TABS.map(([id, icon, label]) =>
+      tabHtml(
+        id,
+        icon,
+        label,
+        hidden(', shown') + '</span>' + (look[id] ? '<i></i>' + hidden(', needs a look') : ''),
+        ' href="#' + id + '"',
+      ),
+    ).join('') +
+    '</nav>'
   );
 }
 
 // `form` carries the state of the threshold form: its token, the value to
 // show, an error to print under it, whether it was just saved.
+export function renderBody(model, form) {
+  const transferNow = transferState(model);
+  const nodeNow = nodeState(model);
+  const view = form.error ? ' class="on-transfer"' : '';
+  return (
+    '<div id="page"' + view + '>' + topHtml(model.identifier, overallState(nodeNow, transferNow)) +
+    tabsHtml(nodeNow, transferNow) + '<main>' +
+    '<section id="donations" class="view' + (isBare(model) ? ' bare' : '') + '" aria-labelledby="news"><div class="region">' +
+    newsHtml(model, nodeNow) + chargeHtml(model, transferNow) + '</div>' +
+    '<div class="body">' + feedHtml(model) + '</div></section>' +
+    '<div class="side">' + transferHtml(model, transferNow, form) + nodeHtml(model, nodeNow) + '</div>' +
+    '</main></div>'
+  );
+}
+
 export function renderPage(model, form) {
-  const footer =
-    model.node === null
-      ? ''
-      : '<footer><p>phoenixd ' + escapeHtml(model.node.version) + ' on ' + escapeHtml(model.node.chain) +
-        '</p></footer>';
   const title = form.error
     ? 'Threshold not saved - Lightning Address'
     : form.saved
       ? 'Threshold saved - Lightning Address'
       : 'Lightning Address';
-  // The band holds the address and the state of the node; the rest sits in
-  // columns under it.
-  return document(
-    title,
-    '<div class="band"><div class="wrap"><h1 translate="no">' + escapeHtml(model.identifier) + '</h1>' +
-      balanceSection(model) + '</div></div>' +
-      '<div class="wrap columns">' +
-      transferSection(model, form) +
-      donationsSection(model) +
-      SEED_SECTION +
-      footer + '</div>',
+  return headHtml(title) + '<body>' + renderBody(model, form) + '</body></html>';
+}
+
+// What is sent first when the node takes its time: the shape of the page.
+// The page itself follows in the same answer, and the stylesheet takes this
+// away as soon as it is there.
+export function renderWaiting(identifier) {
+  const bone = (shape) => '<i class="bone ' + shape + '"></i>';
+  return (
+    headHtml('Lightning Address') + '<body><div class="waiting-page" role="status">' + topHtml(identifier, null) +
+    '<div class="region"><div class="news">' + bone('big') + bone('big short') +
+    '<p>Asking the node for the latest donations.</p></div><div class="charge">' + bone('bar') + bone('under') +
+    '</div></div><div class="body"><div class="bones">' + ('<p>' + bone('chip') + bone('words') + '</p>').repeat(7) + '</div></div>' +
+    '<div class="tabs" aria-hidden="true">' + TABS.map(([id, icon, label]) => tabHtml(id, icon, label)).join('') + '</div></div>'
   );
 }
 
 function renderMessage(title, text) {
-  return document(
-    title + ' - Lightning Address',
-    '<div class="band"><div class="wrap"><h1>' + escapeHtml(title) + '</h1></div></div>' +
-      '<div class="wrap message"><p>' + escapeHtml(text) + '</p>' +
-      '<p><a href="/">Open the balance page</a></p></div>',
+  return (
+    headHtml(title + ' - Lightning Address') + '<body class="plain"><main><h1>' + escapeHtml(title) + '</h1>' +
+    '<p>' + escapeHtml(text) + '</p><p><a class="button" href="/">Open Lightning Address</a></p></main></body></html>'
   );
 }
 
 const ICON =
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#111111"/>' +
-  '<path d="M18 5 8 18h7l-1 9 10-13h-7z" fill="#d9541e"/></svg>';
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#ffd11b"/>' +
+  '<path d="M5 10h6v12H5zM13 10h3v12h-3zM18 10h9v12h-9z" fill="#1e1604"/></svg>';
 
-// The donations as a list of blocks instead of a table: date and amount on
-// one line, the comment under them.
-const NARROW_TABLE = [
-  '  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }',
-  '  tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: var(--space-4); padding-block: var(--space-3); border-block-start: 1px solid var(--border); }',
-  '  tbody tr:first-child { border-block-start: 0; padding-block-start: 0; }',
-  '  td { display: block; padding: 0; border: 0; }',
-  '  .when { white-space: normal; padding-inline-end: 0; }',
-  '  .sat { padding-inline-end: 0; }',
-  '  .comment { grid-column: 1 / -1; }',
+// ---------------------------------------------------------------------------
+// The stylesheet.
+//
+// Lightning yellow and ink. The region that says what came in is yellow with
+// ink on it; on a dark device it is a warm black with yellow on it. The same
+// pair marks what is new in the list, and nothing else is coloured but a
+// problem. Blocks rather than lines: a donation is a block, in the strip, in
+// the list, in each transfer.
+//
+// Tokens first; every colour, size, space, radius and duration below is one
+// of them.
+// ---------------------------------------------------------------------------
+
+const DARK_TOKENS = [
+  '  --region: oklch(0.245 0.045 88); --on-region: oklch(0.9 0.165 93); --on-region-soft: oklch(0.8 0.07 92);',
+  '  --rest: oklch(0.9 0.165 93 / 0.16); --region-line: oklch(0.9 0.165 93 / 0.38);',
+  '  --page: oklch(0.165 0.012 88); --well: oklch(0.21 0.014 88); --bar: oklch(0.24 0.016 88 / 0.82);',
+  '  --text: oklch(0.95 0.008 90); --text-soft: oklch(0.76 0.02 88); --line: oklch(1 0 0 / 0.1);',
+  '  --field: oklch(0.58 0.02 88); --hover: oklch(1 0 0 / 0.05); --action-hover: oklch(0.86 0.02 90);',
+  '  --new: oklch(0.9 0.165 93); --on-new: oklch(0.205 0.03 85);',
+  '  --faint: oklch(0.95 0.008 90 / 0.45); --alert: oklch(0.76 0.15 40); --lift: 0 0 0 1px oklch(1 0 0 / 0.1), 0 12px 32px -8px oklch(0 0 0 / 0.7);',
 ];
 
-// The look is the one of pandul.fr: ink on cream, one burnt orange, square
-// corners, rules instead of boxes, no shadow. Colours come in two layers:
-// the palette, named by hue, and the roles the rules below use. The band is
-// black in both themes; the dark theme gives the page under it the roles of
-// a dark ground. Spacing steps of 4, 8, 12, 16, 24, 32, 48 and 64 px; three
-// text sizes (and one more for a balance too long for the largest) and two
-// weights. The orange marks two things: how far the balance has come, and
-// what needs a look.
-export const STYLE = [
-  ':root {',
-  '  color-scheme: light dark;',
-  '  --cream-100: #f3eee3; --cream-200: #e5ddcd; --cream-300: #d3cfc6; --cream-400: #bdb4a5;',
-  '  --stone-500: #7e7568; --stone-700: #57504a;',
-  '  --ink-700: #43403c; --ink-800: #353433; --ink-900: #211f1c; --ink-950: #111111;',
-  '  --orange-500: #d9541e;',
-  '  --page: var(--cream-100); --surface: var(--cream-200); --text: var(--ink-950);',
-  '  --text-soft: var(--stone-700); --border: var(--cream-300); --control-border: var(--stone-700);',
-  '  --hover: var(--ink-700); --band-edge: var(--ink-950);',
-  '  --accent: var(--orange-500); --tick: var(--stone-500);',
-  '  --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem; --space-4: 1rem;',
-  '  --space-6: 1.5rem; --space-8: 2rem; --space-12: 3rem; --space-16: 4rem;',
-  '  --gutter: clamp(1rem, 4vw, 2.5rem); --mark: 0.625rem;',
-  '  --text-small: 0.9375rem; --text-body: 1.0625rem; --text-display: clamp(2.75rem, 1.85rem + 4.5vw, 4rem);',
-  '  --text-long: clamp(1.75rem, 1.4rem + 1.5vw, 2.5rem);',
-  '  --font-code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;',
-  '}',
-  '@media (prefers-color-scheme: dark) {',
-  '  :root {',
-  '    --page: var(--ink-900); --surface: var(--ink-800); --text: var(--cream-100);',
-  '    --text-soft: var(--cream-400); --border: var(--ink-700); --control-border: var(--cream-400);',
-  // The band is a shade darker than the page: a rule says where it ends.
-  '    --hover: var(--cream-300); --band-edge: var(--ink-700);',
+// The views of a narrow screen: one at a time, the one its tab points at.
+const TABBED = [
+  // A tab opens its view from the top of the page.
+  '  .view { display: none; scroll-margin-block-start: 100vh; }',
+  '  #donations { display: block; }',
+  '  body:has(#transfer:target) #donations, body:has(#node:target) #donations { display: none; }',
+  '  #transfer:target, #node:target { display: block; }',
+  '  .on-transfer:not(:has(.view:target)) #donations { display: none; }',
+  '  .on-transfer:not(:has(.view:target)) #transfer { display: block; }',
+  // The tab of the view that is shown.
+  '  #page:not(:has(#transfer:target, #node:target)):not(.on-transfer) .to-donations,',
+  '  #page:has(#donations:target) .to-donations, #page:has(#transfer:target) .to-transfer,',
+  '  #page:has(#node:target) .to-node, .on-transfer:not(:has(.view:target)) .to-transfer, .waiting-page .to-donations {',
+  '    background: var(--shown); color: var(--on-shown); --stroke: 2.75; --mark: underline;',
   '  }',
+  '  #page:not(:has(#transfer:target, #node:target)):not(.on-transfer) .to-donations .hidden,',
+  '  #page:has(#donations:target) .to-donations .hidden, #page:has(#transfer:target) .to-transfer span > .hidden,',
+  '  #page:has(#node:target) .to-node span > .hidden,',
+  '  .on-transfer:not(:has(.view:target)) .to-transfer span > .hidden { display: inline-block; }',
+];
+
+// The same, without a panel on the left: the list fades out under the bar of
+// tabs, and a view without a list is the region alone, down to the bottom.
+const LOW = [
+  '  .tabs a { min-height: 2.25rem; } .tabs .icon { display: none; }',
+  '  .tabs i { inset: 50% var(--s2) auto auto; translate: 0 -50%; }',
+  '  #page::after { height: calc(4rem + env(safe-area-inset-bottom)); }',
+];
+const FLOATING = [
+  '  #page::after {',
+  '    content: ""; position: fixed; z-index: 1; inset-inline: 0; inset-block-end: 0; height: calc(6.5rem + env(safe-area-inset-bottom));',
+  '    background: linear-gradient(to top, var(--page) 30%, transparent); pointer-events: none;',
+  '  }',
+  '  #page:not(:has(#transfer:target, #node:target)):not(.on-transfer):has(.bare)::after { display: none; }',
+  '  .bare .body { display: none; }',
+  '  #donations.bare .region {',
+  '    min-height: calc(100svh - 3.5rem - env(safe-area-inset-top)); justify-content: space-between;',
+  '    padding-block-end: calc(7rem + env(safe-area-inset-bottom));',
+  '  }',
+];
+
+export const STYLE = [
+  '@font-face {',
+  '  font-family: "Familjen Grotesk"; src: url("' + FONT_PATH + '") format("woff2");',
+  '  font-weight: 400 700; font-style: normal; font-display: swap;',
   '}',
-  '.band {',
-  '  --page: var(--ink-950); --text: var(--cream-100); --text-soft: var(--cream-400);',
-  '  --border: var(--ink-800);',
+  ':root {',
+  '  color-scheme: light dark; scrollbar-color: var(--field) transparent;',
+  '  --region: oklch(0.875 0.175 92); --on-region: oklch(0.205 0.03 85); --on-region-soft: oklch(0.39 0.065 85);',
+  '  --rest: oklch(0.205 0.03 85 / 0.16); --region-line: oklch(0.205 0.03 85 / 0.34);',
+  '  --page: oklch(0.992 0.004 92); --well: oklch(0.965 0.009 92); --bar: oklch(0.985 0.006 92 / 0.82);',
+  '  --text: oklch(0.205 0.018 85); --text-soft: oklch(0.47 0.022 85); --line: oklch(0.205 0.03 85 / 0.11);',
+  '  --field: oklch(0.58 0.02 85); --hover: oklch(0.205 0.03 85 / 0.045); --action-hover: oklch(0.34 0.03 85);',
+  '  --new: oklch(0.875 0.175 92); --on-new: oklch(0.205 0.03 85);',
+  '  --faint: oklch(0.205 0.03 85 / 0.5); --alert: oklch(0.52 0.19 30); --lift: 0 0 0 1px oklch(0.205 0.03 85 / 0.1), 0 12px 32px -8px oklch(0.205 0.03 85 / 0.3);',
+  '  --shown: var(--new); --on-shown: var(--on-new);',
+  '  --s1: 0.25rem; --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.25rem; --s6: 1.5rem; --s8: 2rem; --s12: 3rem; --s16: 4rem;',
+  '  --gutter: max(clamp(1rem, 5vw, 2.5rem), (100vw - 41rem) / 2);',
+  '  --small: 0.875rem; --body: 1.0625rem; --large: 1.25rem;',
+  '  --display: min(clamp(2.5rem, 11.5vw, 4rem), 15vw); --headline: min(clamp(2rem, 9vw, 3rem), 12vw);',
+  '  --r1: 0.1875rem; --r2: 0.375rem; --r3: 0.75rem; --r4: 1.25rem; --round: 99rem;',
+  '  --sum: 4.75rem;',
+  '  --ease: cubic-bezier(0.23, 1, 0.32, 1); --quick: 120ms; --slow: 480ms;',
+  '  --font: "Familjen Grotesk", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;',
+  '  --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;',
   '}',
+  '@media (prefers-color-scheme: dark) { :root {', ...DARK_TOKENS, '} }',
   '*, *::before, *::after { box-sizing: border-box; }',
-  'html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }',
+  'html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; scrollbar-gutter: stable; }',
   'body {',
-  '  margin: 0; background: var(--page); color: var(--text);',
-  '  font: var(--text-body)/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;',
-  '  -webkit-font-smoothing: antialiased;',
+  '  margin: 0; background: var(--page); color: var(--text); font: 400 var(--body)/1.45 var(--font);',
+  '  -webkit-font-smoothing: antialiased; font-synthesis: none; caret-color: currentColor;',
   '}',
+  'h1, h2, h3, p, ol, dl, dd { margin: 0; padding: 0; }',
+  'ol { list-style: none; }',
+  'a { color: inherit; text-underline-offset: 0.2em; text-decoration-thickness: 1px; }',
   '::selection { background: var(--text); color: var(--page); }',
-  '.band {',
-  '  background: var(--page); color: var(--text); padding-block: var(--space-8);',
-  '  border-block-end: 1px solid var(--band-edge);',
+  ':focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }',
+  '.top :focus-visible, .region :focus-visible { outline-color: var(--on-region); }',
+  '.icon {',
+  '  flex: none; width: 1.25em; height: 1.25em; fill: none; stroke: currentColor; stroke-width: var(--stroke, 2);',
+  '  stroke-linecap: round; stroke-linejoin: round;',
   '}',
-  '.wrap { max-width: 40rem; margin-inline: auto; padding-inline: var(--gutter); }',
-  '.columns { padding-block-end: var(--space-12); }',
-  '.message { padding-block: var(--space-8); }',
-  '.message p + p { margin-block-start: var(--space-4); }',
-  'h1, h2 { margin: 0; font-size: var(--text-body); font-weight: 700; line-height: 1.3; text-wrap: balance; }',
-  'h1 { overflow-wrap: anywhere; }',
-  'h1 + .node { margin-block-start: var(--space-6); }',
-  'h2 { margin-block-end: var(--space-4); }',
-  'p { margin: 0; text-wrap: pretty; }',
   '.hidden {',
   '  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;',
   '  clip-path: inset(50%); white-space: nowrap; border: 0;',
   '}',
-  // The band: the balance, the gauge under it, then what the node holds.
-  '.node { display: grid; gap: var(--space-8); }',
-  '.reading { min-width: 0; }',
-  '.balance { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: var(--space-3); }',
-  '.balance .amount {',
-  '  font-size: var(--text-display); font-weight: 700; line-height: 1; letter-spacing: -0.03em;',
-  '  overflow-wrap: anywhere; min-width: 0;',
+  '.total { display: block; }',
+  '.roll, .is { position: relative; }',
+  '.was { position: absolute; inset: 0 auto auto 0; line-height: normal; white-space: nowrap; visibility: hidden; }',
+
+  // The top: the address, whether everything works, and a way to ask again.
+  '.top {',
+  '  display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--s1); background: var(--region); color: var(--on-region);',
+  '  padding: calc(var(--s3) + env(safe-area-inset-top)) calc(var(--gutter) - var(--s3)) 0 var(--gutter);',
   '}',
-  '.balance .long { font-size: var(--text-long); }',
-  '.balance .unit { color: var(--text-soft); white-space: nowrap; }',
-  '.gauge {',
-  '  display: flex; justify-content: space-between; align-items: flex-end; height: var(--space-8);',
-  '  margin-block-start: var(--space-6);',
+  '.top h1 { flex: 1 1 7.25em; min-width: 0; font-size: var(--body); font-weight: 700; line-height: 1.2; overflow-wrap: anywhere; }',
+  '.state {',
+  '  flex: none; display: inline-flex; align-items: center; gap: var(--s2); min-height: 2.75rem; padding: 0 var(--s3);',
+  '  border-radius: var(--round); font-weight: 600; font-size: var(--body); text-decoration: none;',
   '}',
-  '.gauge span { flex: 0 1 0.1875rem; min-width: 1px; height: 40%; background: var(--tick); }',
-  '.gauge .on { height: 100%; background: var(--accent); }',
-  '.scale { margin-block-start: var(--space-2); color: var(--text-soft); font-size: var(--text-small); }',
-  // Label and value on one line, the value under its label when the line is
-  // too short for both; where the list is wide, a column of labels and the
-  // values next to it.
-  '.rows { container: rows / inline-size; margin: 0; border-block-start: 1px solid var(--border); }',
-  '.row {',
-  '  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: var(--space-1) var(--space-4);',
-  '  padding-block: var(--space-3);',
+  '.state i { width: 0.5625rem; height: 0.5625rem; border-radius: var(--round); background: currentColor; }',
+  '.state.waiting i { background: none; box-shadow: inset 0 0 0 2px currentColor; }',
+  '.state.problem { min-height: 2.25rem; background: var(--on-region); color: var(--region); }',
+  // What is drawn lower than a finger still answers to one.
+  '.state, .refresh { position: relative; }',
+  '.state::after, .refresh::after { content: ""; position: absolute; inset: calc(-1 * var(--s1)) 0; }',
+  // After five minutes the button says its name and stands out: a page without
+  // a script cannot ask again by itself, but it can tell how old it is.
+  '.refresh {',
+  '  flex: none; display: flex; align-items: center; justify-content: center; min-width: 2.75rem; height: 2.75rem; padding: 0;',
+  '  border-radius: var(--round); font-size: var(--body); font-weight: 600; text-decoration: none; animation: aged 1ms 300s forwards;',
   '}',
-  '.row + .row { border-block-start: 1px solid var(--border); }',
-  '.row:last-child { padding-block-end: 0; }',
-  '.row dt { color: var(--text-soft); }',
-  '.row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }',
-  '.row .value { flex: 1 1 auto; text-align: end; text-wrap: balance; font-variant-numeric: tabular-nums; }',
-  '.row .note { flex: 1 1 100%; color: var(--text-soft); font-size: var(--text-small); }',
-  '@container rows (min-width: 30rem) {',
-  '  .row { display: grid; grid-template-columns: 12rem minmax(0, 1fr); }',
-  '  .row .value { text-align: start; }',
-  '  .row .note { grid-column: 2; }',
+  '.refresh span { max-width: 0; overflow: hidden; animation: aged-word 1ms 300s forwards; }',
+  // Beside a problem there is no room for the word: the drawing alone.
+  '.state.problem + .refresh { animation-name: aged-drawing; } .state.problem + .refresh span { animation: none; }',
+  '@keyframes aged { to { height: 2.25rem; background: var(--on-region); color: var(--region); padding-inline: var(--s3) var(--s4); margin-inline-end: var(--s3); } }',
+  '@keyframes aged-drawing { to { height: 2.25rem; min-width: 2.25rem; background: var(--on-region); color: var(--region); margin-inline: var(--s1) var(--s3); } }',
+  '@keyframes aged-word { to { max-width: 5rem; padding-inline-start: var(--s2); } }',
+
+  // The region: what came in, and the balance as a strip of donations.
+  '.region { background: var(--region); color: var(--on-region); padding: var(--s6) var(--gutter) var(--s6); }',
+  '.region h2 { text-wrap: balance; }',
+  '.news h2 {',
+  '  max-width: 12em; font-size: var(--display); font-weight: 700; line-height: 0.98; letter-spacing: -0.035em;',
+  '  overflow-wrap: anywhere;',
   '}',
-  // Under the band: one rule and one title per part.
-  '.panel {',
-  '  container: panel / inline-size; margin-block-start: var(--space-12); padding-block-start: var(--space-3);',
-  '  border-block-start: 1px solid var(--text);',
+  '.news p, .note { margin-block-start: var(--s3); color: var(--on-region-soft); text-wrap: pretty; }',
+  '#donations .region, .waiting-page .region { display: flex; flex-direction: column; gap: var(--s6); }',
+  '.level {',
+  '  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 var(--s4);',
+  '  color: var(--on-region-soft); font-variant-numeric: tabular-nums;',
   '}',
-  'code { font-family: var(--font-code); font-size: var(--text-small); }',
-  '.state, .notice { margin-block-end: var(--space-4); }',
-  '.state { color: var(--text-soft); }',
-  '#transfer .state { color: var(--text); }',
-  // What needs a look is said in a box with an orange mark; nothing else on
-  // the page has either.
-  '.notice, .error {',
-  '  position: relative; border: 1px solid var(--text);',
-  '  padding: var(--space-3) var(--space-4) var(--space-3) calc(var(--space-4) + var(--mark) + var(--space-3));',
+  '.strip + .level { margin-block-start: var(--s3); }',
+  '.amount { color: var(--on-region); font-size: var(--large); font-weight: 700; letter-spacing: -0.01em; overflow-wrap: anywhere; }',
+  '.strip { display: flex; gap: 3px; height: 3rem; }',
+  '.part, .rest { flex: 1 1 0; min-width: 3px; border-radius: var(--r2); }',
+  '.part {',
+  '  container-type: inline-size; display: flex; align-items: flex-end; overflow: hidden;',
+  '  background: var(--on-region); color: var(--region);',
   '}',
-  '.notice::before, .error::before {',
-  '  content: ""; position: absolute; inset-inline-start: var(--space-4);',
-  '  inset-block-start: calc(var(--space-3) + 0.75em - var(--mark) / 2);',
-  '  width: var(--mark); height: var(--mark); background: var(--accent);',
+  '.part b { display: none; padding: var(--s1) var(--s2); font-size: var(--small); font-weight: 600; line-height: 1.4; font-variant-numeric: tabular-nums; }',
+  '@container (min-width: 2.5rem) { .part b { display: block; } }',
+  '.part.other, .stale .part { background: var(--on-region-soft); }',
+  '.rest { box-shadow: inset 0 0 0 1.5px var(--region-line); }',
+  '.held .part { background: none; box-shadow: inset 0 0 0 1.5px currentColor; color: var(--on-region); }',
+  ...Array.from({ length: 100 }, (unused, index) => '.w' + (index + 1) + ' { flex-grow: ' + (index + 1) + '; }'),
+
+  // The list: a sum, what it says, when. A transfer is a line of its own.
+  '.body { padding: var(--s4) var(--gutter) calc(var(--s16) + var(--s16) + env(safe-area-inset-bottom)); }',
+  '.columns { display: none; }',
+  '.feed > li { display: grid; grid-template-rows: 1fr; }',
+  '.line {',
+  '  min-height: 0; display: grid; grid-template-columns: var(--sum) minmax(0, 1fr); column-gap: var(--s4);',
+  '  align-items: baseline; padding-block: var(--s3);',
   '}',
-  '.node > .notice { margin-block-end: 0; }',
-  'form { margin-block-start: var(--space-6); }',
-  'label { display: block; margin-block-end: var(--space-2); }',
-  // The field takes the room the button leaves, so the row ends where the
-  // lines above it end.
-  '.field { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }',
-  '.input { flex: 1 1 9rem; max-width: 16rem; display: flex; align-items: center; gap: var(--space-3); }',
-  '.suffix { color: var(--text-soft); }',
-  'input[type="text"] {',
-  '  flex: 1 1 auto; width: 100%; min-width: 0; min-height: 3rem; padding: var(--space-2) var(--space-3);',
-  '  border: 1px solid var(--control-border); border-radius: 0; background: transparent;',
-  '  color: var(--text); font: inherit; font-variant-numeric: tabular-nums;',
+  '.gift + .gift > .line { border-block-start: 1px solid var(--line); }',
+  '.sum { text-align: end; font-size: var(--body); font-variant-numeric: tabular-nums; }',
+  '.sum b { display: inline-block; padding: 0 var(--s2); margin-inline-end: calc(-1 * var(--s2)); border-radius: var(--r2); font-weight: 700; }',
+  '.new .sum b { background: var(--new); color: var(--on-new); }',
+  // A comment keeps its own direction and starts on the same edge as the
+  // others; marks stacked on its letters stay in its line.
+  '.said { grid-column: 2; overflow-wrap: anywhere; text-wrap: pretty; text-align: match-parent; overflow: clip; overflow-clip-margin: 2px; }',
+  '.said.none { color: var(--text-soft); }',
+  '.when { grid-column: 2; color: var(--text-soft); font-size: var(--small); }',
+  '.sent > .line { grid-template-columns: var(--sum) minmax(0, 1fr) auto; padding-block: var(--s3); color: var(--text-soft); font-size: var(--small); }',
+  '.sent .said { grid-row: 1; }',
+  '.sent .when { grid-column: 3; grid-row: 1; }',
+  '.to { display: none; } .fee { white-space: nowrap; }',
+  '.sent b { color: var(--text); font-weight: 600; }',
+  '.sent + .gift > .line { border-block-start: 0; }',
+  '.strip.small { grid-row: 1; height: 0.5rem; gap: 2px; align-self: center; }',
+  '.strip.small .part { background: var(--faint); border-radius: var(--r1); min-width: 2px; }',
+  '.older > .feed { border-block-start: 1px solid var(--line); }',
+  'summary { display: flex; align-items: center; justify-content: space-between; min-height: 3rem; gap: var(--s3); cursor: pointer; list-style: none; font-weight: 600; }',
+  'summary::-webkit-details-marker { display: none; }',
+  '.older > summary { justify-content: center; margin-block-start: var(--s4); padding-inline: var(--s4); border-radius: var(--r3); background: var(--well); }',
+  'details[open] > summary .icon { transform: rotate(180deg); }',
+  'details[open] > summary .closed, details:not([open]) > summary .opened { display: none; }',
+  '.ghosts { display: grid; gap: var(--s4); padding-block: var(--s4); }',
+  '.ghosts i { display: block; height: 3rem; border: 1px dashed var(--field); border-radius: var(--r2); opacity: 0.6; }',
+  '.ghosts i:nth-child(2) { opacity: 0.4; margin-inline-end: 24%; }',
+  '.ghosts i:nth-child(3) { opacity: 0.25; margin-inline-end: 48%; }',
+  '.notice {',
+  '  display: flex; gap: var(--s3); margin-block: var(--s2) var(--s4); padding: var(--s3) var(--s4);',
+  '  border-radius: var(--r3); background: var(--well); color: var(--text);',
   '}',
-  'input[aria-invalid="true"] { border: 2px solid var(--accent); }',
-  'button {',
-  '  flex: none; min-height: 3rem; padding: var(--space-2) var(--space-6); border: 1px solid transparent;',
-  '  border-radius: 0; background: var(--text); color: var(--page); font: inherit;',
-  '  font-size: var(--text-small); font-weight: 700; white-space: nowrap; cursor: pointer;',
-  '  -webkit-tap-highlight-color: transparent;',
+  '.notice .icon { color: var(--alert); margin-block-start: 0.1em; }',
+
+  // The transfer and the node.
+  '#transfer .region h2, #node .region h2 { font-size: var(--body); font-weight: 600; }',
+  '.headline { margin-block-start: var(--s2); max-width: 14em; font-size: var(--headline); font-weight: 700; line-height: 1.02; letter-spacing: -0.03em; text-wrap: balance; }',
+  '#node .strip { margin-block-start: var(--s6); }',
+  '.facts > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 var(--s4); align-items: baseline; padding-block: var(--s3); border-block-start: 1px solid var(--line); }',
+  '.facts > div:first-child { border-block-start: 0; }',
+  '.facts dt { color: var(--text-soft); }',
+  '.facts dd { min-width: 0; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; text-align: end; }',
+  '.facts.stale dd { color: var(--text-soft); }',
+  '.facts .note::first-letter { text-transform: uppercase; }',
+  '.facts .note { grid-column: 1 / -1; margin-block-start: 0; color: var(--text-soft); font-size: var(--small); font-weight: 400; text-align: start; }',
+  'code { font: 400 var(--small)/1.5 var(--code); }',
+  'pre { margin: var(--s3) 0 0; padding: var(--s3) var(--s4); border-radius: var(--r2); background: var(--well); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; }',
+  '.help, .fold p { color: var(--text-soft); text-wrap: pretty; }',
+  '.help, form { padding-block: var(--s3) var(--s4); }',
+  'form + .facts, .facts + .fold { border-block-start: 1px solid var(--line); }',
+  '.fold + .fold { border-block-start: 1px solid var(--line); }',
+  '.fold[open] { padding-block-end: var(--s4); }',
+  '.fold > summary { margin-inline: calc(-1 * var(--s2)); padding-inline: var(--s2); border-radius: var(--r2); }',
+  'label { display: block; font-weight: 600; margin-block-end: var(--s2); }',
+  '.field { display: flex; gap: var(--s2); }',
+  '.input { position: relative; flex: 1 1 auto; min-width: 0; }',
+  '.input input {',
+  '  width: 100%; min-height: 3rem; padding: 0 var(--s12) 0 var(--s4); border: 1px solid var(--field); border-radius: var(--r3);',
+  '  background: transparent; color: var(--text); font: 600 var(--large)/1.2 var(--font); font-variant-numeric: tabular-nums;',
   '}',
-  '@media (hover: hover) { button:hover { background: var(--hover); } }',
-  'button:active { background: var(--hover); }',
-  // One ring everywhere, in the colour of the text around it.
-  ':focus-visible { outline: 3px solid var(--text); outline-offset: 3px; }',
-  '.help, .saved { margin-block-start: var(--space-3); font-size: var(--text-small); }',
-  '.error { margin-block-start: var(--space-4); font-size: var(--text-small); }',
-  '.help { color: var(--text-soft); }',
-  '.saved, .error { font-weight: 700; }',
-  'table { width: 100%; border-collapse: collapse; }',
-  'th, td { padding: var(--space-3) 0; border-block-start: 1px solid var(--border); text-align: start; vertical-align: baseline; }',
-  'th { border-block-start: 0; padding-block-start: 0; color: var(--text-soft); font-size: var(--text-small); font-weight: 400; }',
-  '.when { color: var(--text-soft); font-size: var(--text-small); white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-4); }',
-  '.sat { text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; padding-inline-end: var(--space-4); }',
-  // A comment written from right to left keeps its own direction, and
-  // starts on the same edge as the others.
-  '.comment { width: 100%; overflow-wrap: anywhere; text-align: match-parent; }',
-  'pre {',
-  '  margin: var(--space-3) 0 0; padding: var(--space-3) var(--space-4); background: var(--surface);',
-  '  white-space: pre-wrap; overflow-wrap: anywhere;',
+  '.input input[aria-invalid] { border: 2px solid var(--alert); }',
+  '.input input:focus-visible { outline-offset: 0; }',
+  '.suffix { position: absolute; inset-block: 0; inset-inline-end: var(--s4); display: grid; place-items: center; color: var(--text-soft); pointer-events: none; }',
+  'button, .button {',
+  '  display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); min-height: 3rem; padding: 0 var(--s6);',
+  '  border: 0; border-radius: var(--r3); background: var(--text); color: var(--page); font: 600 var(--body)/1 var(--font);',
+  '  text-decoration: none; white-space: nowrap; cursor: pointer; touch-action: manipulation;',
   '}',
-  'pre + .rows { margin-block-start: var(--space-6); }',
-  'a { color: inherit; text-decoration-thickness: from-font; text-underline-offset: 0.15em; }',
-  'footer { margin-block-start: var(--space-12); color: var(--text-soft); font-size: var(--text-small); }',
-  ':target { scroll-margin-block-start: var(--space-4); }',
-  // The donations on a narrow screen, and wherever enlarged text leaves the
-  // table as little room (the second rule measures in the size of the text).
-  '@media (max-width: 34rem) {',
-  ...NARROW_TABLE,
+  '.news .button { background: var(--on-region); color: var(--region); padding-inline-start: var(--s5); }',
+  '.news p:has(.button) { margin-block-start: var(--s5); }',
+  '.hint, .error { margin-block-start: var(--s2); font-size: var(--small); color: var(--text-soft); text-wrap: pretty; }',
+  '.error { color: var(--alert); font-weight: 600; }',
+  '.saved { width: fit-content; margin-block-start: var(--s2); padding: 0 var(--s2); border-radius: var(--r2); background: var(--new); color: var(--on-new); font-size: var(--small); font-weight: 600; }',
+  '.latest { border-block-start: 1px solid var(--line); padding-block-start: var(--s4); }',
+  '.latest h3 { font-size: var(--body); font-weight: 600; }',
+  '.latest .sent > .line { padding-block: var(--s2); }',
+
+  // The bar of tabs, floating at the bottom of a phone.
+  '.tabs {',
+  '  position: fixed; z-index: 2; inset-inline: 0; inset-block-end: calc(var(--s3) + env(safe-area-inset-bottom));',
+  '  display: flex; width: min(19.25rem, 100% - 2 * var(--s3)); margin-inline: auto; padding: var(--s1);',
+  '  border-radius: var(--round); background: var(--bar); box-shadow: var(--lift);',
+  '  -webkit-backdrop-filter: blur(20px) saturate(1.8); backdrop-filter: blur(20px) saturate(1.8);',
   '}',
-  '@container panel (max-width: 32rem) {',
-  ...NARROW_TABLE,
+  '.tabs a {',
+  '  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.125rem;',
+  '  flex: 1 1 0; min-width: 0; min-height: 3.25rem; padding: 0 var(--s1); border-radius: var(--round);',
+  '  color: var(--text); font-size: min(var(--small), 4.4vw); font-weight: 600; line-height: 1.2; text-decoration: none;',
+  '  touch-action: manipulation;',
   '}',
-  // A wide screen, on two columns: the balance beside what the node holds,
-  // then the transfer and the seed beside the donations.
-  '@media (min-width: 60em) {',
-  '  .wrap { max-width: 70rem; }',
-  '  .band { padding-block: var(--space-12); }',
-  '  .node, .columns { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); column-gap: var(--space-16); }',
-  '  .node { row-gap: var(--space-6); align-items: start; }',
-  '  .node > .notice { grid-column: 1 / -1; }',
-  '  .columns { grid-template-rows: auto 1fr; row-gap: 0; align-items: start; }',
-  '  .list { grid-column: 2; grid-row: 1 / span 2; }',
-  '  .aside { grid-column: 1; grid-row: 2; }',
-  '  footer { grid-column: 1 / -1; }',
+  '.tabs span > .hidden { display: none; }',
+  '.tabs i { position: absolute; inset-block-start: var(--s1); inset-inline-start: calc(50% + var(--s3)); width: 0.5rem; height: 0.5rem; border-radius: var(--round); background: var(--alert); }',
+
+  // A page of one sentence: the region alone.
+  '.plain { background: var(--region); color: var(--on-region); }',
+  '.plain main { padding: var(--s16) var(--gutter); }',
+  '.plain h1 { max-width: 12em; font-size: var(--display); line-height: 0.98; letter-spacing: -0.035em; text-wrap: balance; }',
+  '.plain p { margin-block-start: var(--s4); max-width: 32rem; }',
+  '.plain .button { background: var(--on-region); color: var(--region); }',
+  '.plain :focus-visible { outline-color: var(--on-region); }',
+
+  // While the node takes its time: the shape of the page, until it is there.
+  '.bone { display: block; border-radius: var(--r2); background: var(--rest); }',
+  '.bone.big { width: 86%; height: calc(var(--display) * 0.98 - var(--s2)); margin-block-end: var(--s2); }',
+  '.bone.short { width: 56%; }',
+  '.bone.bar { height: 3rem; }',
+  '.bone.under { width: 40%; height: 1.3125rem; margin-block: calc(var(--s3) + var(--s1)) var(--s1); }',
+  '.bones p { display: grid; grid-template-columns: var(--sum) minmax(0, 1fr); column-gap: var(--s4); padding-block: var(--s4); border-block-start: 1px solid var(--line); }',
+  '.bones p:first-child { border-block-start: 0; }',
+  '.bones .bone { height: 1.5rem; background: var(--well); }',
+  '.bones .chip { width: 2.875rem; justify-self: end; }',
+  '.bones p:nth-child(3n + 1) .words { width: 92%; } .bones p:nth-child(3n + 2) .words { width: 34%; } .bones p:nth-child(3n) .words { width: 68%; }',
+  'body:has(> #page) > .waiting-page { display: none; }',
+  '@supports not selector(:has(a)) { .waiting-page { display: none; } .tabs { display: none; } }',
+
+  '@supports selector(:has(a)) {',
+  '@media (max-width: 79.99em), (max-height: 35.99em) {', ...TABBED, '}',
+  '@media (max-width: 62.49em), (max-height: 35.99em) {', ...FLOATING, '}',
+  '@media (max-height: 26em) {', ...LOW, '}',
   '}',
-  // The button gives way under the finger. Its colours change at once: a
-  // transition on them would also run when the page loads, from the grey of
-  // the browser.
+
+  // The narrowest phones: the state keeps its word and leaves the address whole.
+  '@media (max-width: 24em) { .refresh { animation-name: aged-drawing; } .refresh span { animation: none; } }',
+  '@media (max-width: 22.5em) { .state { padding-inline: var(--s2); font-size: var(--small); } .state.problem .icon { display: none; } }',
+
+  // Where there is room for a time on the right of the comment.
+  '@media (min-width: 38em) {',
+  '  :root { --sum: 5.5rem; }',
+  '  .line { grid-template-columns: var(--sum) minmax(0, 1fr) auto; }',
+  '  .to { display: inline; }',
+  '  .said { grid-row: 1; }',
+  '  .when { grid-column: 3; grid-row: 1; }',
+  '  .columns { display: grid; grid-template-columns: var(--sum) minmax(0, 1fr) auto; column-gap: var(--s4); padding-block-end: var(--s1); color: var(--text-soft); font-size: var(--small); }',
+  '  .columns span:first-child { text-align: end; }',
+  '}',
+
+  // A screen wide enough for two columns: the region holds the left one, and
+  // stays while the rest scrolls. Not on a low window, where it would not fit.
+  '@media (min-width: 62.5em) and (min-height: 36em) {',
+  '  :root { --panel: clamp(22rem, 32vw, 36rem); --inset: clamp(1.75rem, 2.6vw, 3rem); --display: clamp(3rem, 4.5vw, 5rem); --headline: clamp(2.25rem, 3.2vw, 3.25rem); }',
+  '  body:not(.plain)::before { content: ""; position: fixed; inset-block: 0; inset-inline-start: 0; width: var(--panel); background: var(--region); }',
+  '  .top { position: fixed; z-index: 2; inset-block-start: 0; inset-inline-start: 0; width: var(--panel); padding: var(--s6) calc(var(--inset) - var(--s3)) 0 var(--inset); }',
+  '  .region { position: fixed; z-index: 1; inset-block: 5rem 0; inset-inline-start: 0; width: var(--panel); padding: var(--s8) var(--inset) 7rem; overflow-y: auto; }',
+  '  #donations .region, .waiting-page .region, #transfer .region, #node .region { display: flex; flex-direction: column; justify-content: space-between; gap: var(--s6); }',
+  '  .bone.bar { height: 5.5rem; }',
+  '  #transfer .region, #node .region { justify-content: center; gap: 0; }',
+  '  .news { margin-block: auto; }',
+  '  .region .strip { flex: none; height: 5.5rem; }',
+  '  .state, .refresh span { font-size: var(--small); }',
+  '  #page main, .waiting-page .body { margin-inline-start: var(--panel); }',
+  '  .body { max-width: 50rem; padding: var(--s8) clamp(2rem, 4vw, 4rem) var(--s16); }',
+  '  .tabs { inset-inline: var(--inset) auto; inset-block-end: var(--s6); margin: 0; width: calc(var(--panel) - 2 * var(--inset)); background: var(--rest); box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }',
+  '  .tabs a { min-height: 2.5rem; flex-direction: row; color: var(--on-region); }',
+  '  .tabs .icon { display: none; }',
+  '  .tabs i { inset-block-start: 50%; inset-inline: auto var(--s2); translate: 0 -50%; background: currentColor; }',
+  '  .tabs :focus-visible { outline-color: var(--on-region); }',
+  '  :root { --shown: var(--on-region); --on-shown: var(--region); }',
+  '}',
+
+  // Wide enough for everything at once: the transfer and the node beside the
+  // list, as two cards.
+  '@media (min-width: 80em) and (min-height: 36em) {',
+  '  .tabs { display: none; }',
+  '  .region { padding-block-end: var(--inset); }',
+  '  #page main { display: grid; grid-template-columns: minmax(0, 1fr) 21rem; column-gap: clamp(2rem, 3vw, 4rem); padding: var(--s8) clamp(2rem, 3vw, 4rem); max-width: 86rem; align-items: start; }',
+  // The cards stay while the list scrolls, and scroll on their own once a
+  // fold makes them taller than the window. The inset leaves room for a ring.
+  '  .side { position: sticky; inset-block-start: var(--s6); max-height: calc(100vh - 2 * var(--s6)); overflow-y: auto; display: grid; gap: var(--s4); margin: calc(-1 * var(--s2)); padding: var(--s2); scrollbar-width: thin; }',
+  '  #page .body { max-width: none; padding: 0; }',
+  '  #transfer, #node { padding: var(--s5); border-radius: var(--r4); background: var(--well); scroll-margin-block: var(--s8); }',
+  '  #transfer .region, #node .region { position: static; width: auto; padding: 0; background: none; color: var(--text); overflow: visible; display: block; }',
+  '  #transfer .region :focus-visible, #node .region :focus-visible { outline-color: var(--text); }',
+  '  #transfer .region h2, #node .region h2 { font-size: var(--body); font-weight: 400; color: var(--text-soft); }',
+  '  .headline { margin-block-start: var(--s1); font-size: var(--large); line-height: 1.25; letter-spacing: -0.012em; }',
+  '  .view .note { margin-block-start: var(--s1); color: var(--text-soft); font-size: var(--small); }',
+  '  #node .strip { height: 0.75rem; gap: 2px; margin-block-start: var(--s4); }',
+  '  #node .part, #node .rest { border-radius: var(--r1); }',
+  '  #node .part { background: var(--text); }',
+  '  #node .rest { background: var(--line); box-shadow: none; }',
+  '  #node .level { margin-block-start: var(--s2); color: var(--text-soft); font-size: var(--small); }',
+  '  #transfer .body, #node .body { margin-block-start: var(--s4); }',
+  '  form { border-block-start: 1px solid var(--line); padding-block: var(--s4); }',
+  '  .facts dt, .facts dd, label, .fold p, .help { font-size: var(--small); }',
+  '  #node .facts { border-block-start: 1px solid var(--line); }',
+  '  .facts > div:last-child { padding-block-end: 0; }',
+  '  .facts + .fold { margin-block-start: var(--s3); }',
+  '  .fold[open]:last-child { padding-block-end: 0; }',
+  '  #transfer pre, #node pre { background: var(--page); }',
+  '  .input input, button { min-height: 2.75rem; }',
+  '  button { padding-inline: var(--s5); }',
+  '  .latest { display: none; }',
+  '}',
+
+  // A pointer: what it is on answers at once. The donation under it stands
+  // out in the strip.
+  '@media (hover: hover) and (pointer: fine) {',
+  '  .gift:hover > .line { background: var(--hover); box-shadow: var(--s2) 0 0 var(--hover); }',
+  '  button:hover { background: var(--action-hover); }',
+  '  .refresh:hover, .state:not(.problem):hover { background: var(--rest); }',
+  '  .older > summary:hover { background: var(--line); }',
+  '  .fold > summary:hover { background: var(--hover); }',
+  ...Array.from(
+    { length: STRIP_PARTS },
+    (unused, index) => '  body:has(.g' + index + ':hover) .strip:has(.p' + index + ') .part:not(.p' + index + ') { opacity: 0.35; }',
+  ),
+  '}',
+
+  // Motion: what was not there at the last visit opens its place in the
+  // list, and fills its place in the strip. Once, when the page arrives.
   '@media (prefers-reduced-motion: no-preference) {',
-  '  button { transition: transform 160ms ease; }',
-  '  button:active { transform: scale(0.97); }',
+  '  @view-transition { navigation: auto; }',
+  '  ::view-transition-group(root) { animation-duration: 180ms; }',
+  '  button, .button, .state, .refresh, .tabs a { transition: scale var(--quick) var(--ease); }',
+  '  button:active, .button:active, .state:active, .refresh:active, .tabs a:active { scale: 0.96; }',
+  '  summary .icon { transition: transform 180ms var(--ease); }',
+  '  .feed .fresh { --wait: 390ms; animation: arrive var(--slow) var(--wait) var(--ease) backwards; }',
+  '  .feed .fresh > .line { overflow: hidden; animation: open var(--slow) var(--wait) var(--ease) backwards; }',
+  '  .feed .fresh + .gift:not(.fresh) > .line { animation: under var(--slow) 150ms var(--ease) backwards; }',
+  '  .feed .fresh:nth-child(1) { --wait: 150ms; } .feed .fresh:nth-child(2) { --wait: 210ms; }',
+  '  .feed .fresh:nth-child(3) { --wait: 270ms; } .feed .fresh:nth-child(4) { --wait: 330ms; }',
+  '  .charge .fresh { animation: fill 700ms 150ms var(--ease) backwards; }',
+  '  .is { animation: roll-in 360ms 250ms var(--ease) backwards; }',
+  '  .was { animation: roll-out 140ms 150ms ease-in both; }',
+  '  .refresh:active .icon { rotate: 90deg; }',
+  // On a wide screen both cards are in sight: the one a link points at says so.
+  '  @media (min-width: 80em) and (min-height: 36em) { #transfer:target, #node:target { animation: point 1.4s ease-out; } }',
+  '  .bone { animation: wait 1.4s ease-in-out infinite alternate; }',
   '}',
-  // Colours forced by the system: the ticks and the mark keep one each.
+  '@keyframes arrive { from { grid-template-rows: 0fr; opacity: 0; } }',
+  '@keyframes open { from { padding-block: 0; border-color: transparent; } }',
+  '@keyframes under { from { border-color: transparent; } }',
+  '@keyframes fill { from { flex-grow: 0; min-width: 0; } }',
+  '@keyframes roll-in { from { inset-block-start: 0.3em; opacity: 0; } }',
+  '@keyframes roll-out { from { visibility: visible; opacity: 1; } to { visibility: hidden; translate: 0 -0.2em; opacity: 0; } }',
+  '@keyframes wait { to { opacity: 0.5; } }',
+  '@keyframes point { from, 50% { box-shadow: 0 0 0 4px var(--new); } }',
+
+  // Colours forced by the system: the drawings keep theirs.
   '@media (forced-colors: active) {',
-  '  .gauge span { forced-color-adjust: none; background: GrayText; }',
-  '  .gauge .on, .notice::before, .error::before { forced-color-adjust: none; background: Highlight; }',
+  '  .part, .rest, .state i, .tabs i { forced-color-adjust: none; }',
+  '  .part, .strip.small .part { background: CanvasText; color: Canvas; } .state i, .tabs i { background: Highlight; }',
+  '  .rest, #node .rest { background: none; border: 1px solid CanvasText; }',
+  '  .new .sum b { outline: 2px solid Highlight; }',
+  '  button, .button, .state.problem, .tabs { border: 1px solid; } .tabs a { text-decoration: var(--mark, none) 2px; }',
   '}',
   '',
 ].join('\n');
@@ -921,11 +1674,11 @@ export const STYLE = [
 // ---------------------------------------------------------------------------
 
 const SECURITY_HEADERS = {
-  // Nothing but this page's own stylesheet and icon is ever loaded, and no
-  // script at all: a comment that got through the escaping would still be
+  // Nothing but this page's own stylesheet, icon and font is ever loaded, and
+  // no script at all: a comment that got through the escaping would still be
   // inert.
   'content-security-policy':
-    "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   'x-frame-options': 'DENY',
   'x-content-type-options': 'nosniff',
   // Not "no-referrer": with it a browser posts the form with "Origin: null",
@@ -1005,7 +1758,15 @@ export function createHandler({
   readFileText = readText,
   writeSettings = writeFileAtomically,
   token = randomBytes(32).toString('hex'),
+  slowAfterMs = SLOW_AFTER_MS,
 }) {
+  // What phoenixd said last, for the day it does not answer. It lives as long
+  // as this program and is written nowhere.
+  const memory = {};
+  // A slow answer tells the visit before the donations are read. When they are
+  // not read in the end, that visit does not count: this is the one before.
+  let uncounted = null;
+
   function send(request, response, status, type, body, extraHeaders = {}) {
     response.writeHead(status, {
       ...SECURITY_HEADERS,
@@ -1022,12 +1783,45 @@ export function createHandler({
     html(request, response, status, renderMessage(title, text));
 
   async function page(request, response, status, form) {
-    const model = await gather({ config, phoenixd, readFileText, clock });
-    return html(
+    const now = clock();
+    let visit = readVisit(request.headers.cookie, now);
+    if (uncounted !== null && visit.loadedAt === uncounted.loadedAt) visit = visitAt(uncounted.before, now);
+    const gathered = gather({ config, phoenixd, readFileText, clock, memory, visit });
+    const formOf = (model) => ({ token, value: String(model.thresholdSat), ...form });
+    // A visit counts when the page was read, donations and all.
+    const wasRead = (model) => model.donations !== null && model.donationsSaidAt === null;
+    const reading = request.method === 'GET' && status === 200;
+
+    if (reading) {
+      let timer;
+      const late = new Promise((resolve) => {
+        timer = setTimeout(resolve, slowAfterMs, null);
+      });
+      const inTime = await Promise.race([gathered, late]);
+      clearTimeout(timer);
+      if (inTime === null) {
+        // The node takes its time: the shape of the page goes first, the page
+        // follows in the same answer.
+        response.writeHead(status, {
+          ...SECURITY_HEADERS,
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': visitCookie(visit, now),
+        });
+        response.write(renderWaiting(config.identifier));
+        const model = await gathered;
+        if (!wasRead(model)) uncounted = { loadedAt: now, before: visit };
+        response.end(renderBody(model, formOf(model)) + '</body></html>');
+        return status;
+      }
+    }
+    const model = await gathered;
+    return send(
       request,
       response,
       status,
-      renderPage(model, { token, value: String(model.thresholdSat), ...form }),
+      'text/html; charset=utf-8',
+      renderPage(model, formOf(model)),
+      reading && wasRead(model) ? { 'set-cookie': visitCookie(visit, model.now) } : {},
     );
   }
 
@@ -1105,6 +1899,12 @@ export function createHandler({
     }
     if (path === '/style.css') return send(request, response, 200, 'text/css; charset=utf-8', STYLE);
     if (path === '/icon.svg') return send(request, response, 200, 'image/svg+xml', ICON);
+    // The one answer a browser may keep: it holds nothing of this device.
+    if (path === FONT_PATH) {
+      return send(request, response, 200, 'font/woff2', FONT, {
+        'cache-control': 'private, max-age=31536000, immutable',
+      });
+    }
     return message(request, response, 404, 'Page not found', 'This app has one page.');
   }
 
@@ -1116,9 +1916,13 @@ export function createHandler({
       entry.status = await route(request, response, entry);
     } catch (error) {
       entry.error = error.message;
-      entry.status = response.headersSent
-        ? response.statusCode
-        : send(request, response, 500, 'text/plain; charset=utf-8', 'Internal error\n');
+      if (response.headersSent) {
+        // Half an answer is out already: cut it, rather than leave it open.
+        entry.status = response.statusCode;
+        response.destroy();
+      } else {
+        entry.status = send(request, response, 500, 'text/plain; charset=utf-8', 'Internal error\n');
+      }
     }
     entry.ms = clock() - startedAt;
     log(entry);
@@ -1157,6 +1961,239 @@ export function createHttpServer(options) {
   }
   return server;
 }
+
+// ---------------------------------------------------------------------------
+// The font: Familjen Grotesk 400 to 700, Latin, as published by Fontsource
+// (@fontsource-variable/familjen-grotesk 5.3.1), under the SIL Open Font
+// License 1.1. Copyright 2021 The Familjen Grotesk Project Authors
+// (https://github.com/Familjen-Sthlm/Familjen-Grotesk). It is part of this
+// file so that the page asks nothing of the Internet.
+// SHA-256 414d5dfe5f3d02a327f99ad9121bd77ae931b5b754565578fb0ce4fede2de268
+// ---------------------------------------------------------------------------
+
+const FONT = Buffer.from(
+  [
+    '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',
+  ].join(''),
+  'base64',
+);
 
 // ---------------------------------------------------------------------------
 // Entry point.

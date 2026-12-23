@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
@@ -22,6 +23,8 @@ const TOKEN = 'c'.repeat(64);
 const HOST = 'device.example:4753';
 const NOW = Date.UTC(2026, 10, 30, 12);
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
 
 const stops = [];
 after(async () => {
@@ -41,9 +44,12 @@ async function setup({ files = {}, phoenixd = {}, env = {}, options = {} } = {})
     SWEEP_STATUS_FILE: 'status',
     ...env,
   });
+  world.phoenixd = new dashboard.PhoenixdReader({ baseUrl: world.config.phoenixdUrl, password: world.config.phoenixdPassword, timeoutMs: 2000 });
   const server = createHttpServer({
     config: world.config,
-    phoenixd: new dashboard.PhoenixdReader({ baseUrl: world.config.phoenixdUrl, password: world.config.phoenixdPassword, timeoutMs: 2000 }),
+    phoenixd: world.phoenixd,
+    // A busy machine is not a slow node: the tests of the wait set their own.
+    slowAfterMs: 60_000,
     log: (entry) => world.logs.push(entry),
     clock: () => time.now,
     readFileText: async (path) => world.files[path] ?? null,
@@ -95,6 +101,19 @@ async function setup({ files = {}, phoenixd = {}, env = {}, options = {} } = {})
   return world;
 }
 
+// A node that answers, but for one of its parts.
+async function readerWithout(part) {
+  const fake = await startFakePhoenixd({ clock: () => NOW, balanceSat: 651 });
+  stops.push(() => fake.stop());
+  const reader = new dashboard.PhoenixdReader({ baseUrl: fake.url, password: LIMITED_PASSWORD, timeoutMs: 2000 });
+  reader[part] = async () => {
+    throw new dashboard.PhoenixdError('phoenixd answered HTTP 500');
+  };
+  return reader;
+}
+
+const FONT_PATH = '/familjen-grotesk-414d5dfe.woff2';
+
 const sweepStatus = (now, fields = {}) =>
   JSON.stringify({
     version: 1,
@@ -117,19 +136,38 @@ const tagNamesOf = (html) => [...html.matchAll(/<([a-zA-Z][a-zA-Z0-9]*)\b/g)].ma
 // The text of a page: inline tags leave no gap, the others end a run of text.
 const textOf = (html) =>
   html
-    .replace(/<\/?(time|code|span)\b[^>]*>/g, '')
+    .replace(/<\/?(time|code|span|b|q|i)\b[^>]*>/g, '')
     .replace(/<[^>]*>/g, ' ')
     .replace(/\s+/g, ' ');
+
+// A payment that left the node, as phoenixd lists it: 'sent' counts the fee.
+const sendOut = (world, amountSat, feeSat, at, fields = {}) =>
+  world.fake.state.outgoing.push({
+    subType: 'lightning',
+    paymentId: 'payment-' + at,
+    paymentHash: 'a'.repeat(64),
+    isPaid: true,
+    sent: amountSat + feeSat,
+    fees: feeSat * 1000,
+    completedAt: at + 3000,
+    createdAt: at,
+    ...fields,
+  });
+
+// The page as a browser that was here before asks for it.
+const getSeen = (world, since, loadedAt) =>
+  world.request('GET', '/', { headers: { cookie: 'lightning_address_seen=' + since + '.' + loadedAt } });
 
 // --- what the page shows ----------------------------------------------------
 
 test('the page shows the balance, the fee credit, the channel and the transfer', async () => {
   const world = await setup({
     files: {
-      status: sweepStatus(NOW, { lastTransfer: { at: NOW - 3 * 3600_000, amountSat: 20_873, feeSat: 87 } }),
+      status: sweepStatus(NOW, { lastTransfer: { at: NOW - 3 * HOUR, amountSat: 20_873, feeSat: 87 } }),
     },
   });
   world.fake.receive(2100, { externalId: 'Thanks for the tutorials!', at: Date.UTC(2026, 10, 28, 9, 5) });
+  sendOut(world, 20_873, 87, NOW - 3 * HOUR);
   world.fake.state.balanceSat = 12_345;
   const page = await world.get('/');
   assert.equal(page.status, 200);
@@ -137,74 +175,94 @@ test('the page shows the balance, the fee credit, the channel and the transfer',
   const text = textOf(page.text);
 
   assert.match(text, /sats@pandul\.fr/);
-  assert.match(text, /12,345 sat spendable/);
+  assert.match(text, /12,345 sat in the node/);
   assert.match(text, /Fee credit 1,200 sat Held by ACINQ to pay for the next channel\. It cannot be withdrawn\./);
-  assert.match(text, /Can still receive 1,950,000 sat/);
+  assert.match(text, /1,950,000 sat can still come in/);
   assert.match(text, /Channel Open/);
-  assert.match(text, /On\. The balance is sent once it reaches 1,000 sat\./);
+  assert.match(text, /The balance is sent once it reaches 1,000 sat\./);
   assert.match(text, /Sends to lno1qgsqvg\.\.\.7xyfzr /);
-  assert.match(text, /Last transfer 20,873 sat 30 Nov 2026,? (at )?09:00 UTC, fee 87 sat/);
-  assert.match(text, /Thanks for the tutorials!/);
-  assert.match(text, /28 Nov 2026,? (at )?09:05 UTC/);
-  assert.match(text, /2,100 sat/);
+  assert.match(text, /20,873 sat sent in 30 days/);
+  assert.match(text, /20,873 sat sent to your wallet, fee 87 sat 2 h ago/);
+  assert.match(text, /2,100 sat Thanks for the tutorials! 2 days ago/);
+  // How long ago to read, the date in UTC for whoever points at it.
+  assert.match(page.text, /<time datetime="2026-11-28T09:05:00\.000Z" title="28 Nov 2026,? (at )?09:05 UTC">2 days ago<\/time>/);
   assert.match(text, /phoenixd 0\.9\.3-test on mainnet/);
   // The threshold in use, in the form that changes it.
   assert.match(page.text, /<input id="threshold" name="thresholdSat"[^>]* value="1000"/);
   assert.match(text, /Between 500 and 5,000,000 sat\. Each transfer costs 4 sat plus 0\.4%\./);
   // Where the seed is read, never the seed.
-  assert.match(text, /The 12 words of the node are not shown on this page/);
+  assert.match(text, /This page never shows the 12 words of the node\./);
   assert.match(text, /cat \/phoenix\/\.phoenix\/seed\.dat/);
 });
 
-test('the page shows the last 20 donations, the newest first', async () => {
+test('the page shows the last 20 donations, the newest first, and folds the older ones', async () => {
   const world = await setup();
   for (let index = 1; index <= 25; index += 1) {
     world.fake.receive(index, { externalId: 'donation number ' + index, at: NOW - (26 - index) * MINUTE });
   }
   const page = await world.get('/');
   const comments = [...page.text.matchAll(/donation number (\d+)/g)].map((match) => Number(match[1]));
-  assert.deepEqual(comments, Array.from({ length: 20 }, (unused, index) => 25 - index));
-  assert.equal(world.fake.state.requests.find((request) => request.path === '/payments/incoming').query, 'limit=20');
+  assert.deepEqual(comments, Array.from({ length: 25 }, (unused, index) => 25 - index));
+  const [shown, older] = page.text.split('<details class="older">');
+  assert.equal(shown.match(/donation number/g).length, 20);
+  assert.equal(older.match(/donation number/g).length, 5);
+  assert.match(textOf(older), /^ Show Hide 5 older donations /);
+  for (const list of ['incoming', 'outgoing']) {
+    assert.equal(world.fake.state.requests.find((request) => request.path === '/payments/' + list).query, 'limit=100');
+  }
 });
 
 test('the page says what is missing instead of showing nothing', async () => {
   const empty = await setup({ phoenixd: { channels: [], balanceSat: 0, feeCreditSat: 800 } });
   const text = textOf((await empty.get('/')).text);
-  assert.match(text, /0 sat spendable/);
-  assert.match(text, /Channel None yet Donations add to the fee credit until it covers the cost of the first channel\./);
-  assert.match(text, /No donations yet\./);
+  assert.match(text, /800 sat held as fee credit until the first channel opens/);
+  assert.match(text, /No channel yet Donations add to the fee credit until it covers the cost of the first channel\./);
+  assert.match(text, /No donations yet The first one shows up here, with its message\./);
   assert.match(text, /The transfer service has not reported yet\./);
-  assert.match(text, /Last transfer None yet/);
+  assert.doesNotMatch(text, /Last transfers/);
+  // The transfer works and nothing left yet.
+  empty.files.status = sweepStatus(NOW);
+  assert.match(textOf((await empty.get('/')).text), /Nothing sent yet The balance is sent once it reaches 1,000 sat\./);
 
   // phoenixd is down: the page still answers, and the form is still there.
   const down = await setup({ env: { PHOENIXD_URL: 'http://127.0.0.1:9' } });
   const page = await down.get('/');
   assert.equal(page.status, 200);
-  assert.match(textOf(page.text), /The node did not answer\. It may still be starting: reload this page in a minute\./);
-  assert.match(textOf(page.text), /The node did not send its payments\./);
+  assert.match(textOf(page.text), /The node is not answering It may still be starting\. Refresh this page in a minute\. Refresh/);
+  assert.doesNotMatch(textOf(page.text), /No donations yet/);
   assert.match(page.text, /<form method="post" action="\/threshold"/);
 
   const testnet = await setup({ phoenixd: { chain: 'testnet3' } });
   assert.match(textOf((await testnet.get('/')).text), /The node runs on testnet3, not on mainnet\./);
+
+  // The node answers, and one of its lists does not come.
+  const partial = await setup({ options: { phoenixd: await readerWithout('donations') } });
+  assert.match(textOf((await partial.get('/')).text), /Donations did not load The node answers, but did not send its payments\./);
 });
 
 test('each state of the transfer has its sentence', async () => {
   const sentences = {
-    'no-offer': /Off: no offer file yet\. Nothing is sent until the offer of your wallet is in place\./,
-    'invalid-offer': /Off: the offer file does not hold a BOLT12 offer\. Nothing is sent\./,
-    'own-offer': /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
-    'no-password': /The transfer service cannot reach the node\. Nothing is sent\./,
-    'wrong-chain': /The transfer service cannot reach the node\. Nothing is sent\./,
-    'phoenixd-unreachable': /The transfer service cannot reach the node\. Nothing is sent\./,
-    'no-channel': /On\. Waiting for a channel that can send\./,
-    starting: /On\. A transfer is on its way\./,
-    sending: /On\. A transfer is on its way\./,
-    'payment-pending': /On\. A transfer is on its way\./,
-    'retry-later': /The last transfer failed\. Next try after 30 Nov 2026,? (at )?12:05 UTC\./,
-    failed: /The last transfer failed\. Next try after 30 Nov 2026,? (at )?12:05 UTC\./,
-    'below-threshold': /On\. The balance is sent once it reaches 1,000 sat\./,
-    sent: /On\. The balance is sent once it reaches 1,000 sat\./,
-    'something-new': /The transfer service reports a state this page does not know\./,
+    'no-offer': /The transfer is off There is no offer file yet\. Nothing is sent until the offer of your wallet is in place\./,
+    'invalid-offer': /The transfer is off The offer file does not hold a BOLT12 offer\. Nothing is sent\./,
+    'own-offer': /The transfer is off The offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
+    'no-password': /The transfer is stopped The transfer service cannot reach the node\. Nothing is sent\./,
+    'wrong-chain': /The transfer is stopped The transfer service cannot reach the node\. Nothing is sent\./,
+    'phoenixd-unreachable': /The transfer is stopped The transfer service cannot reach the node\. Nothing is sent\./,
+    'no-channel': /The transfer is waiting No channel can send yet\./,
+    starting: /A transfer is on its way The whole balance goes to your wallet\./,
+    sending: /A transfer is on its way The whole balance goes to your wallet\./,
+    'payment-pending': /A transfer is on its way The whole balance goes to your wallet\./,
+    'retry-later': /The last transfer failed Next try in 5 min\. The balance stays in the node\./,
+    failed: /The last transfer failed Next try in 5 min\. The balance stays in the node\./,
+    'below-threshold': /Nothing sent yet The balance is sent once it reaches 1,000 sat\./,
+    sent: /Nothing sent yet The balance is sent once it reaches 1,000 sat\./,
+    'something-new': /The transfer is not reporting The transfer service reports a state this page does not know\./,
+  };
+  // The word at the top of the page, which leads to the view that explains it.
+  const words = {
+    'no-offer': 'Transfer off', 'invalid-offer': 'Transfer off', 'own-offer': 'Transfer off',
+    'no-password': 'Transfer stopped', 'wrong-chain': 'Transfer stopped', 'phoenixd-unreachable': 'Transfer stopped',
+    'retry-later': 'Transfer failed', failed: 'Transfer failed', 'something-new': 'Transfer stopped',
   };
   const world = await setup();
   for (const [state, sentence] of Object.entries(sentences)) {
@@ -213,13 +271,16 @@ test('each state of the transfer has its sentence', async () => {
       nextAttemptAt: NOW + 5 * MINUTE,
       lastFailure: { at: NOW - MINUTE, reason: 'recipient is offline' },
     });
-    const text = textOf((await world.get('/')).text);
+    const page = (await world.get('/')).text;
+    const text = textOf(page);
     assert.match(text, sentence, state);
-    assert.match(text, /Last failure 30 Nov 2026,? (at )?11:59 UTC recipient is offline/, state);
+    assert.match(text, /Last failure 1 min ago recipient is offline\. /, state);
+    const [, problem, href, word] = /<a class="state( problem)?" href="(#[a-z]+)">.*?([A-Z][a-z ]+)<\/a>/.exec(page);
+    assert.deepEqual([word, href, Boolean(problem)], words[state] ? [words[state], '#transfer', true] : ['Ready', '#node', false], state);
   }
   // A report that stopped coming is said to be old.
   world.files.status = sweepStatus(NOW - 10 * MINUTE);
-  assert.match(textOf((await world.get('/')).text), /The transfer service has not reported since 30 Nov 2026,? (at )?11:49 UTC\./);
+  assert.match(textOf((await world.get('/')).text), /The last report of the transfer service came 10 min ago\./);
 });
 
 test('an offer of the node itself in the file is said, with where to put the right one', async () => {
@@ -227,7 +288,7 @@ test('an offer of the node itself in the file is said, with where to put the rig
   world.files.status = sweepStatus(NOW, { state: 'own-offer' });
   const page = (await world.get('/')).text;
   const text = textOf(page);
-  assert.match(page, /<p class="notice problem">Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\.<\/p>/);
+  assert.match(page, /<p class="note">The offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\.<\/p>/);
   // Where the offer of the wallet goes, as when the file is missing.
   assert.match(text, /write the BOLT12 offer of your wallet \(it starts with lno1\) to this file:/);
   // The two ends of the offer of the file are there to tell it from the one
@@ -240,79 +301,318 @@ test('an offer of the node itself in the file is said, with where to put the rig
   assert.match(textOf((await world.get('/')).text), /Sends to lno1qgsqvg\.\.\.7xyfzr /);
 });
 
-test('the gauge draws how far the balance is from the threshold, while the transfer is on', async () => {
+test('the strip draws how far the balance is from the threshold, while the transfer is on', async () => {
   const world = await setup({ files: { status: sweepStatus(NOW) } });
-  // The ticks drawn, how many of them are reached, and the line under them.
-  const gaugeOf = async () => {
+  // How much of the strip is filled and left, in hundredths, and the line under it.
+  const stripOf = async () => {
     const page = (await world.get('/')).text;
-    const gauge = /<div class="gauge" aria-hidden="true">((?:<span(?: class="on")?><\/span>)*)<\/div><p class="scale">([^<]*)<\/p>/.exec(page);
-    if (gauge === null) {
-      assert.doesNotMatch(page, /class="gauge"|class="scale"/);
+    const strip = /<div class="strip" aria-hidden="true">((?:<span class="(?:part|rest) [^"]*">(?:<b>[^<]*<\/b>)?<\/span>)*)<\/div><p class="level">.*?<\/p>/.exec(page.split('<section id="transfer"')[0]);
+    if (strip === null) {
+      assert.doesNotMatch(page.split('<section id="transfer"')[0], /class="strip"|class="next"/);
       return null;
     }
-    // The reached ticks come first, in one run.
-    assert.match(gauge[1], /^(<span class="on"><\/span>)*(<span><\/span>)*$/);
-    return {
-      ticks: gauge[1].split('</span>').length - 1,
-      reached: gauge[1].split('<span class="on">').length - 1,
-      caption: gauge[2],
-    };
+    const width = (kind) => [...strip[1].matchAll(new RegExp('"' + kind + ' w([0-9]+)', 'g'))].reduce((sum, match) => sum + Number(match[1]), 0);
+    // What is left comes last.
+    assert.match(strip[1], /^(<span class="part [^>]*>(<b>[^<]*<\/b>)?<\/span>)*(<span class="rest [^>]*><\/span>)?$/);
+    return { filled: width('part'), left: width('rest'), next: /<span class="next">([^<]*)<\/span>/.exec(strip[0])[1] };
   };
-  const next = 'Next transfer at 1,000 sat';
-  for (const [balanceSat, reached, caption] of [
-    [0, 0, next],
-    [5, 0, next],
-    [640, 32, next],
+  const next = 'next transfer at 1,000 sat';
+  for (const [balanceSat, filled, left, caption] of [
+    [0, 0, 100, next],
+    [5, 1, 100, next],
+    [640, 64, 36, next],
     // Never full before the threshold is reached.
-    [999, 49, next],
-    [1000, 50, 'Threshold of 1,000 sat reached'],
-    [12_345, 50, 'Threshold of 1,000 sat reached'],
+    [999, 100, 1, next],
+    [1000, 100, 0, 'threshold of 1,000 sat reached'],
+    [12_345, 100, 0, 'threshold of 1,000 sat reached'],
   ]) {
     world.fake.state.balanceSat = balanceSat;
-    assert.deepEqual(await gaugeOf(), { ticks: 50, reached, caption }, balanceSat + ' sat');
+    assert.deepEqual(await stripOf(), { filled, left, next: caption }, balanceSat + ' sat');
   }
 
   // Against the threshold the transfer uses, not the one just saved.
   world.fake.state.balanceSat = 1250;
   world.files.settings = '{"thresholdSat":5000}\n';
   world.files.status = sweepStatus(NOW, { thresholdSat: 2500 });
-  assert.deepEqual(await gaugeOf(), { ticks: 50, reached: 25, caption: 'Next transfer at 2,500 sat' });
+  assert.deepEqual(await stripOf(), { filled: 50, left: 50, next: 'next transfer at 2,500 sat' });
   // A report that names none: the one of the page.
   world.files.status = sweepStatus(NOW, { thresholdSat: null });
-  assert.deepEqual(await gaugeOf(), { ticks: 50, reached: 12, caption: 'Next transfer at 5,000 sat' });
+  assert.deepEqual(await stripOf(), { filled: 25, left: 75, next: 'next transfer at 5,000 sat' });
   world.files.settings = undefined;
 
-  // Drawn while the transfer is on, whatever it is doing.
-  for (const state of ['below-threshold', 'sent', 'no-channel', 'starting', 'sending', 'payment-pending']) {
-    world.files.status = sweepStatus(NOW, { state });
-    assert.equal((await gaugeOf())?.ticks, 50, state);
+  // Drawn while the balance is on its way to the wallet, a failed try included.
+  for (const [state, caption] of [
+    ['below-threshold', 'threshold of 1,000 sat reached'],
+    ['sent', 'threshold of 1,000 sat reached'],
+    ['no-channel', 'waiting for a channel'],
+    ['starting', 'on its way to your wallet'],
+    ['sending', 'on its way to your wallet'],
+    ['payment-pending', 'on its way to your wallet'],
+    ['retry-later', 'next try in 5 min'],
+    ['failed', 'next try in 5 min'],
+  ]) {
+    world.files.status = sweepStatus(NOW, { state, nextAttemptAt: NOW + 5 * MINUTE });
+    assert.deepEqual(await stripOf(), { filled: 100, left: 0, next: caption }, state);
   }
   // Not drawn when the balance is not on its way anywhere, or not known.
-  for (const state of ['no-offer', 'invalid-offer', 'own-offer', 'no-password', 'wrong-chain', 'phoenixd-unreachable', 'retry-later', 'failed', 'something-new']) {
+  for (const state of ['no-offer', 'invalid-offer', 'own-offer', 'no-password', 'wrong-chain', 'phoenixd-unreachable', 'something-new']) {
     world.files.status = sweepStatus(NOW, { state });
-    assert.equal(await gaugeOf(), null, state);
+    assert.equal(await stripOf(), null, state);
   }
   world.files.status = sweepStatus(NOW - 10 * MINUTE);
-  assert.equal(await gaugeOf(), null, 'a report that stopped coming');
+  assert.equal(await stripOf(), null, 'a report that stopped coming');
   world.files.status = undefined;
-  assert.equal(await gaugeOf(), null, 'no report');
+  assert.equal(await stripOf(), null, 'no report');
 
   const down = await setup({ env: { PHOENIXD_URL: 'http://127.0.0.1:9' }, files: { status: sweepStatus(NOW) } });
-  assert.doesNotMatch((await down.get('/')).text, /class="gauge"|class="scale"/);
+  assert.doesNotMatch((await down.get('/')).text, /class="strip"|class="level"/);
 });
 
-test('a balance of nine digits or more is set smaller, and no other', async () => {
+test('before the first channel, what came in is shown as fee credit and not as a balance of zero', async () => {
+  const world = await setup({ phoenixd: { channels: [], balanceSat: 0, feeCreditSat: 651 }, files: { status: sweepStatus(NOW) } });
+  world.fake.receive(420, { at: NOW - 3 * HOUR });
+  world.fake.receive(231, { at: NOW - HOUR });
+  world.fake.state.balanceSat = 0;
+  const donations = (await world.get('/')).text.split('<section id="transfer"')[0];
+  assert.match(textOf(donations), /651 sat held as fee credit until the first channel opens/);
+  assert.doesNotMatch(textOf(donations), /0 sat in the node|next transfer/);
+  assert.match(donations, /<div class="strip held" aria-hidden="true"><span class="part w65 p1"><b>420<\/b><\/span><span class="part w35 p0"><b>231<\/b><\/span><\/div>/);
+  // Once there is a channel, or a balance, the credit is back among the facts of the node.
+  world.fake.state.channels = [{ state: 'Normal', inboundLiquiditySat: 5000 }];
+  assert.match(textOf((await world.get('/')).text), /0 sat in the node/);
+});
+
+test('the balance is written whole, whatever its size', async () => {
   const world = await setup();
   for (const [balanceSat, amount] of [
-    [0, '<span class="amount">0 sat</span>'],
-    [99_999_999, '<span class="amount">99,999,999 sat</span>'],
-    [100_000_000, '<span class="amount long">100,000,000 sat</span>'],
-    [2_100_000_000_000_000, '<span class="amount long">2,100,000,000,000,000 sat</span>'],
+    [0, '0 sat'],
+    [100_000_000, '100,000,000 sat'],
+    [2_100_000_000_000_000, '2,100,000,000,000,000 sat'],
   ]) {
     world.fake.state.balanceSat = balanceSat;
     const page = (await world.get('/')).text;
-    assert.ok(page.includes(amount + ' <span class="unit">spendable</span>'), balanceSat + ' sat');
+    assert.ok(page.includes('<span class="amount">' + amount + '</span> <span class="unit">in the node</span>'), amount);
   }
+});
+
+test('the strip is made of the donations still in the node, the oldest first', () => {
+  const donations = [{ amountSat: 210 }, { amountSat: 21 }, { amountSat: 420 }, { amountSat: 1000 }];
+  const sats = (parts) => parts.map((part) => [part.sat, part.index]);
+  assert.deepEqual(sats(dashboard.partsOf(651, donations)), [[420, 2], [21, 1], [210, 0]]);
+  // A donation partly gone, and an amount no known donation explains.
+  assert.deepEqual(sats(dashboard.partsOf(300, donations)), [[69, 2], [21, 1], [210, 0]]);
+  assert.deepEqual(sats(dashboard.partsOf(5000, donations)), [[3349, null], [1000, 3], [420, 2], [21, 1], [210, 0]]);
+  assert.deepEqual(dashboard.partsOf(0, donations), []);
+  // However many there are, the strip keeps a bounded number of parts.
+  const many = dashboard.partsOf(500, Array.from({ length: 100 }, () => ({ amountSat: 5 })));
+  assert.equal(many.length, 15);
+  assert.equal(many.reduce((sum, part) => sum + part.sat, 0), 500);
+});
+
+test('what left for the wallet stands in the list, right before the donations it carried', async () => {
+  const world = await setup({ files: { status: sweepStatus(NOW) } });
+  world.fake.receive(700, { externalId: 'first', at: NOW - 5 * HOUR });
+  world.fake.receive(400, { externalId: 'second', at: NOW - 4 * HOUR });
+  sendOut(world, 1092, 8, NOW - 4 * HOUR + MINUTE);
+  world.fake.receive(300, { externalId: 'third', at: NOW - 2 * HOUR });
+  // Neither a payment that failed nor one that is not Lightning is a transfer.
+  sendOut(world, 5000, 24, NOW - 3 * HOUR, { isPaid: false });
+  sendOut(world, 5000, 24, NOW - 3 * HOUR, { subType: 'splice_out' });
+  const page = (await world.get('/')).text;
+  const feed = /<ol class="feed">(.*?)<\/ol>/.exec(page)[1];
+  assert.match(
+    textOf(feed),
+    /^ 300 sat third 2 h ago 1,092 sat sent to your wallet, fee 8 sat 3 h ago 400 sat second 4 h ago 700 sat first 5 h ago $/,
+  );
+  // It is drawn as the two donations it carried.
+  assert.match(feed, /<div class="strip small" aria-hidden="true"><span class="part w64"><\/span><span class="part w36"><\/span><\/div>/);
+  assert.match(textOf(page), /Automatic transfer 1,092 sat sent in 30 days/);
+  assert.match(textOf(page), /Last transfers 1,092 sat sent to your wallet, fee 8 sat 3 h ago/);
+
+  // Paid by hand, to an invoice: not what the transfer does, and not counted as sent.
+  sendOut(world, 50, 4, NOW - HOUR, { invoice: 'lnbc1' });
+  const after = textOf((await world.get('/')).text);
+  assert.match(after, /50 sat paid to an invoice, fee 4 sat/);
+  assert.match(after, /Automatic transfer 1,092 sat sent in 30 days/);
+
+  // Without the list, the one transfer the report names.
+  const reported = await setup({
+    files: { status: sweepStatus(NOW, { lastTransfer: { at: NOW - 3 * HOUR, amountSat: 20_873, feeSat: 87 } }) },
+    options: { phoenixd: await readerWithout('transfers') },
+  });
+  assert.match(textOf((await reported.get('/')).text), /20,873 sat sent 3 h ago/);
+});
+
+test('only a Lightning payment that succeeded counts as sent, whatever phoenixd lists', async () => {
+  const paid = { subType: 'lightning', isPaid: true, sent: 1100, fees: 8400, createdAt: NOW - HOUR, completedAt: NOW - HOUR + 5 };
+  const list = [
+    { ...paid, sent: 10, fees: 4000, createdAt: NOW - DAY, completedAt: null, invoice: 'lnbc1' },
+    paid,
+    { ...paid, isPaid: false },
+    { ...paid, subType: 'splice_out' },
+    { ...paid, sent: '1100' },
+    { ...paid, fees: undefined },
+    { ...paid, createdAt: '<b>' },
+    null,
+  ];
+  const reader = new dashboard.PhoenixdReader({
+    baseUrl: 'http://phoenixd.example',
+    password: LIMITED_PASSWORD,
+    fetchImpl: async () => new Response(JSON.stringify(list)),
+  });
+  // The newest first, the fee rounded down to a sat and taken out of what was sent.
+  assert.deepEqual(await reader.transfers(), [
+    { at: NOW - HOUR + 5, startedAt: NOW - HOUR, amountSat: 1092, feeSat: 8, toOffer: true },
+    { at: NOW - DAY, startedAt: NOW - DAY, amountSat: 6, feeSat: 4, toOffer: false },
+  ]);
+});
+
+test('what came in since the last visit is said first, and marked in the list', async () => {
+  const world = await setup();
+  world.fake.receive(1000, { externalId: 'long ago', at: NOW - 40 * DAY });
+  world.fake.receive(500, { externalId: 'seen', at: NOW - 3 * DAY });
+  world.fake.receive(210, { externalId: 'not seen', at: NOW - 5 * HOUR });
+  world.fake.receive(21, { externalId: 'not seen either', at: NOW - 10 * MINUTE });
+  const newOnes = (page) => [...page.matchAll(/<li class="gift g[0-9]+ new( fresh)?">.*?<q>([^<]*)<\/q>/g)].map((match) => match[2] + (match[1] ?? ''));
+
+  // Never here before: the last days, and nothing is called new.
+  const first = await world.get('/');
+  assert.match(textOf(first.text), /3 donations, 731 sat in the last 30 days/);
+  assert.deepEqual(newOnes(first.text), []);
+  assert.equal(
+    first.headers['set-cookie'][0],
+    'lightning_address_seen=0.' + NOW + '; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax',
+  );
+
+  // Back two days later.
+  const back = await getSeen(world, NOW - 9 * DAY, NOW - 2 * DAY);
+  assert.match(textOf(back.text), /2 new donations, 231 sat since your last visit, 2 days ago/);
+  assert.deepEqual(newOnes(back.text), ['not seen either fresh', 'not seen fresh']);
+  assert.match(back.headers['set-cookie'][0], new RegExp('^lightning_address_seen=' + (NOW - 2 * DAY) + '\\.' + NOW + ';'));
+
+  // The same visit, a moment later: still new, no longer moving in.
+  const again = await getSeen(world, NOW - 2 * DAY, NOW - MINUTE);
+  assert.match(textOf(again.text), /2 new donations, 231 sat since your last visit, 2 days ago/);
+  assert.deepEqual(newOnes(again.text), ['not seen either', 'not seen']);
+  assert.doesNotMatch(again.text, /class="was"/);
+
+  // One of the two came in since the last load: the numbers roll from what
+  // they were, which is not read aloud.
+  const between = await getSeen(world, NOW - 2 * DAY, NOW - 20 * MINUTE);
+  const rolls = [...between.text.matchAll(/<span class="roll"><span class="is">([^<]*)<\/span><span class="was" aria-hidden="true">([^<]*)<\/span><\/span>/g)];
+  assert.deepEqual(rolls.map((roll) => [roll[1], roll[2]]), [['2', '1'], ['31', '10'], ['76', '55']]);
+  assert.match(textOf(between.text.replaceAll(/<span class="was"[^>]*>[^<]*<\/span>/g, '')), /2 new donations, 231 sat since .* 14,076 sat in the node/);
+  // Not the balance, once a transfer has left in between.
+  sendOut(world, 100, 4, NOW - 5 * MINUTE);
+  assert.equal((await getSeen(world, NOW - 2 * DAY, NOW - 20 * MINUTE)).text.match(/class="was"/g).length, 2);
+
+  // One, and none.
+  assert.match(textOf((await getSeen(world, NOW - 9 * DAY, NOW - HOUR)).text), /1 new donation, 21 sat since your last visit, 1 h ago/);
+  world.time.now = NOW + DAY;
+  assert.match(textOf((await getSeen(world, 0, NOW)).text), /No new donations since your last visit, 1 day ago/);
+});
+
+test('the cookie of the last visit is two times, and anything else is no visit', async () => {
+  const none = { since: 0, loadedAt: 0 };
+  const name = 'lightning_address_seen=';
+  assert.deepEqual(dashboard.readVisit('a=1; ' + name + (NOW - DAY) + '.' + (NOW - HOUR) + '; b=2', NOW), { since: NOW - HOUR, loadedAt: NOW - HOUR });
+  for (const cookie of [
+    undefined, '', name, name + 'x', name + NOW, name + '1.2', name + NOW + '.' + NOW + '.' + NOW,
+    // Ahead of the clock, or in the wrong order.
+    name + '0.' + (NOW + 1), name + (NOW - 1) + '.' + (NOW - 2),
+    name + '<script>.' + NOW, 'x' + name + '0.' + NOW, name + '0.' + NOW + 'e9',
+  ]) {
+    assert.deepEqual(dashboard.readVisit(cookie, NOW), none, String(cookie));
+  }
+
+  // Told by the page alone, and only when the donations were read.
+  const world = await setup();
+  for (const answer of [
+    await world.get('/style.css'), await world.get('/nothing-here'), await world.request('HEAD', '/'),
+    await world.post({ token: TOKEN, thresholdSat: 'x' }), await world.post({ token: TOKEN, thresholdSat: '2000' }),
+  ]) {
+    assert.equal(answer.headers['set-cookie'], undefined);
+  }
+  const down = await setup({ env: { PHOENIXD_URL: 'http://127.0.0.1:9' } });
+  assert.equal((await down.get('/')).headers['set-cookie'], undefined);
+});
+
+test('a node that stops answering leaves what it said last on the page, with its age', async () => {
+  const world = await setup({ files: { status: sweepStatus(NOW) } });
+  world.fake.receive(210, { externalId: 'still here', at: NOW - HOUR });
+  await world.get('/');
+  await world.fake.stop();
+  world.time.now = NOW + 10 * MINUTE;
+  world.files.status = sweepStatus(world.time.now);
+  const page = await world.get('/');
+  assert.equal(page.status, 200);
+  const text = textOf(page.text);
+  assert.match(text, /The node is not answering It last answered 10 min ago\. Refresh/);
+  assert.match(text, /12,555 sat in the node/);
+  // Nothing on it is given as true now: neither the channel nor what is next.
+  assert.match(text, /Channel Unknown/);
+  assert.doesNotMatch(text, /Channel Open|next transfer|threshold of/);
+  assert.match(text, /still here/);
+  assert.match(page.text, /<a class="state problem" href="#node">/);
+  assert.match(page.text, /<div class="charge stale">/);
+  // Nothing of it was written anywhere, and that visit does not count.
+  assert.deepEqual(world.writes, []);
+  assert.equal(page.headers['set-cookie'], undefined);
+});
+
+test('a node that takes its time gets the shape of the page first, then the page', async () => {
+  const world = await setup({ options: { slowAfterMs: 20 } });
+  world.fake.receive(210, { externalId: 'worth the wait', at: NOW - HOUR });
+  const read = world.phoenixd.donations.bind(world.phoenixd);
+  world.phoenixd.donations = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    return read();
+  };
+  const page = await getSeen(world, 0, NOW - DAY);
+  assert.equal(page.status, 200);
+  const [shape, body] = page.text.split('<div id="page">');
+  assert.match(textOf(shape), /Asking the node for the latest donations\./);
+  assert.doesNotMatch(shape, /worth the wait|name="token"/);
+  assert.match(textOf(body), /1 new donation, 210 sat since your last visit, 1 day ago/);
+  assert.equal(page.text.match(/<html\b/g).length, 1);
+  assert.equal(page.text.match(/<body\b/g).length, 1);
+  assert.match(page.text, /<\/body><\/html>$/);
+  assert.match(page.headers['content-security-policy'], /^default-src 'none'; style-src 'self'/);
+  assert.match(page.headers['set-cookie'][0], new RegExp('=' + (NOW - DAY) + '\\.' + NOW + ';'));
+
+  // Slow, then nothing: that visit is not one, and what came in is still new
+  // at the next, however late.
+  world.phoenixd.donations = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    throw new Error('no answer');
+  };
+  world.time.now = NOW + DAY;
+  world.fake.receive(21, { externalId: 'came in between', at: NOW + HOUR });
+  const lost = await getSeen(world, NOW - DAY, NOW);
+  const cookie = lost.headers['set-cookie'][0].split(';')[0];
+  assert.equal(cookie, 'lightning_address_seen=' + NOW + '.' + (NOW + DAY));
+  world.phoenixd.donations = read;
+  world.time.now = NOW + 2 * DAY;
+  const found = await world.request('GET', '/', { headers: { cookie } });
+  assert.match(textOf(found.text), /1 new donation, 21 sat since your last visit, 2 days ago/);
+});
+
+test('an answer that breaks half way is cut, never left open', async () => {
+  const world = await setup({
+    options: {
+      slowAfterMs: 5,
+      readFileText: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        throw new Error('the disk is gone');
+      },
+    },
+  });
+  const startedAt = Date.now();
+  const text = await rawExchange(world.port, 'GET / HTTP/1.1\r\nHost: ' + HOST + '\r\n\r\n');
+  assert.ok(Date.now() - startedAt < 1400, 'the connection was left open');
+  assert.match(text, /Asking the node/);
+  assert.doesNotMatch(text, /<\/html>|\r\n0\r\n\r\n$/);
+  assert.equal(world.logs[0].error, 'the disk is gone');
 });
 
 // --- hostile text -----------------------------------------------------------
@@ -346,7 +646,7 @@ test('a comment written to act in the page is shown as the text it is', async ()
   // The page is built of the same tags, in the same order, as with kind donors.
   assert.deepEqual(tagsOf(page), tagsOf((await plain.get('/')).text));
   // And none of them is one a comment tried to add.
-  const allowed = ['html', 'head', 'meta', 'title', 'link', 'body', 'main', 'h1', 'h2', 'section', 'p', 'span', 'dl', 'div', 'dt', 'dd', 'code', 'form', 'input', 'label', 'button', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'time', 'pre', 'footer'];
+  const allowed = ['html', 'head', 'meta', 'title', 'link', 'body', 'header', 'nav', 'main', 'h1', 'h2', 'h3', 'section', 'p', 'span', 'b', 'i', 'q', 'a', 'svg', 'path', 'ol', 'li', 'dl', 'div', 'dt', 'dd', 'code', 'form', 'input', 'label', 'button', 'time', 'pre', 'details', 'summary'];
   assert.deepEqual([...new Set(tagNamesOf(page))].filter((name) => !allowed.includes(name)), []);
   assert.equal(page.match(/<form\b/g).length, 1);
   assert.equal(page.match(/<input\b/g).length, 2);
@@ -366,18 +666,39 @@ test('the page holds no script, no inline style and no handler', async () => {
     (await world.post({ token: TOKEN, thresholdSat: 'x' })).text,
   ];
   for (const page of pages) {
-    assert.doesNotMatch(page, /<script|javascript:|<iframe|<object|<embed|<img|<svg/i);
+    // The only drawings are the ones of the source, word for word.
+    const drawn = Object.values(dashboard.ICONS).reduce((text, icon) => text.replaceAll(icon, ''), page);
+    assert.doesNotMatch(drawn, /<script|javascript:|<iframe|<object|<embed|<img|<svg|<path/i);
     for (const tag of tagsOf(page)) {
       assert.doesNotMatch(tag, /\son[a-z]+\s*=|\sstyle\s*=|\ssrcdoc\s*=/i, tag);
       const link = /\s(?:href|src|action)="([^"]*)"/.exec(tag);
-      if (link) assert.match(link[1], /^\/[a-z.]*$/, tag);
+      if (link && link[1] !== FONT_PATH) assert.match(link[1], /^(\/[a-z.]*|#(donations|transfer|node))$/, tag);
     }
   }
   const style = await world.get('/style.css');
   assert.equal(style.headers['content-type'], 'text/css; charset=utf-8');
-  assert.doesNotMatch(style.text, /@import|url\(|expression\(|javascript:|https?:/i);
+  assert.deepEqual(style.text.match(/url\([^)]*\)/g), ['url("' + FONT_PATH + '")']);
+  assert.doesNotMatch(style.text, /@import|expression\(|javascript:|https?:/i);
+  for (const icon of Object.values(dashboard.ICONS)) {
+    assert.match(icon, /^<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="[MmLlHhVvAaZz0-9 .-]+"\/><\/svg>$/);
+  }
   assert.equal((await world.get('/icon.svg')).headers['content-type'], 'image/svg+xml');
   assert.doesNotMatch((await world.get('/icon.svg')).text, /<script|href|on[a-z]+=/i);
+});
+
+test('the font is the published one, from the page itself, and the one answer a browser keeps', async () => {
+  const world = await setup();
+  const response = await fetch('http://127.0.0.1:' + world.port + FONT_PATH);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'font/woff2');
+  assert.equal(response.headers.get('cache-control'), 'private, max-age=31536000, immutable');
+  assert.match(response.headers.get('content-security-policy'), /^default-src 'none'/);
+  const digest = createHash('sha256').update(Buffer.from(await response.arrayBuffer())).digest('hex');
+  assert.equal(digest, '414d5dfe5f3d02a327f99ad9121bd77ae931b5b754565578fb0ce4fede2de268');
+  // Its address changes with its bytes, and the source names its licence.
+  assert.ok(FONT_PATH.includes(digest.slice(0, 8)));
+  assert.match(source, new RegExp('SIL Open Font\\s+// License 1\\.1\\. Copyright 2021 The Familjen Grotesk Project Authors'));
+  assert.ok(source.includes('SHA-256 ' + digest));
 });
 
 test('every answer forbids scripts, framing and outside content', async () => {
@@ -394,7 +715,7 @@ test('every answer forbids scripts, framing and outside content', async () => {
   for (const answer of answers) {
     assert.equal(
       answer.headers['content-security-policy'],
-      "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
     );
     assert.equal(answer.headers['x-frame-options'], 'DENY');
     assert.equal(answer.headers['x-content-type-options'], 'nosniff');
@@ -413,6 +734,13 @@ test('text that cannot be seen or that reorders its line is taken out of a comme
   // The joiners that some scripts and emoji need are kept.
   assert.equal(plainText('\u0646\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645'), '\u0646\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645');
   assert.equal(plainText('\u{1f468}\u200d\u{1f469}\u200d\u{1f467}'), '\u{1f468}\u200d\u{1f469}\u200d\u{1f467}');
+  // So are the flags of England, Scotland and Wales, spelled with characters
+  // that cannot be seen; the same characters outside a flag are not kept.
+  const england = '\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}';
+  assert.equal(plainText('go ' + england + '!'), 'go ' + england + '!');
+  assert.equal(plainText('hi\u{e0068}\u{e0069}\u{e007f}'), 'hi');
+  assert.equal(plainText('\u{1f3f4}' + '\u{e0061}'.repeat(40) + '\u{e007f}'), '\u{1f3f4}');
+  assert.equal(plainText('\u{1f3f4}\u{e0067}\u{e0062}'), '\u{1f3f4}');
   // Cut to 300 characters, never in the middle of one.
   const long = plainText('\u{1f600}'.repeat(5000));
   assert.equal([...long].length, 301);
@@ -422,14 +750,21 @@ test('text that cannot be seen or that reorders its line is taken out of a comme
   assert.equal(escapeHtml('<a href="x" title=\'y\'>&</a>'), '&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;');
 });
 
+test('a line of a comment never starts with a lone sign, and nothing else of it changes', async () => {
+  const world = await setup();
+  world.fake.receive(1, { externalId: 'Bravo ! Une question : « pourquoi ? » 1 : 2 a!b' });
+  const comment = /<q>([^<]*)<\/q>/.exec((await world.get('/')).text)[1];
+  assert.equal(comment, 'Bravo\u00a0! Une question\u00a0: «\u00a0pourquoi\u00a0?\u00a0» 1\u00a0: 2 a!b');
+});
+
 test('a very long comment is cut, and a page of them stays a page', async () => {
   const world = await setup();
   for (let index = 0; index < 20; index += 1) {
-    world.fake.receive(1, { externalId: ('W'.repeat(80) + ' <b>') .repeat(200) });
+    world.fake.receive(1, { externalId: ('W'.repeat(80) + ' <u>') .repeat(200) });
   }
   const page = (await world.get('/')).text;
   assert.ok(page.length < 60_000, page.length + ' characters');
-  assert.doesNotMatch(page, /<b>/);
+  assert.doesNotMatch(page, /<u>/);
 });
 
 test('nothing phoenixd or the transfer reports can act in the page either', async () => {
@@ -453,7 +788,7 @@ test('nothing phoenixd or the transfer reports can act in the page either', asyn
   });
   world.fake.receive(1, { externalId: mark });
   const page = (await world.get('/')).text;
-  assert.doesNotMatch(page, /<i\b/);
+  assert.doesNotMatch(page, /<i id/);
   assert.ok(page.includes(escapeHtml(mark)));
   assert.match(page, /<title>Lightning Address<\/title>/);
 });
@@ -486,7 +821,7 @@ test('the page only reads phoenixd, with the password that cannot pay', async ()
   assert.deepEqual([...new Set(asked.map((request) => request.method))], ['GET']);
   assert.deepEqual(
     [...new Set(asked.map((request) => request.path))].sort(),
-    ['/getbalance', '/getinfo', '/payments/incoming'],
+    ['/getbalance', '/getinfo', '/payments/incoming', '/payments/outgoing'],
   );
   assert.deepEqual([...new Set(asked.map((request) => request.access))], ['limited']);
 
@@ -540,7 +875,8 @@ test('a threshold saved on the page is the one the transfer uses', async () => {
   assert.deepEqual(world.writes, [{ path: 'settings', text: '{"thresholdSat":2500}\n' }]);
 
   const page = await world.get('/?saved=1');
-  assert.match(page.text, /<p class="saved" role="status">Threshold saved\. In use within a minute\.<\/p>/);
+  assert.match(page.text, /<p class="saved" role="status">Threshold saved\.<\/p>/);
+  assert.match(textOf(page.text), /The threshold goes to 2,500 sat within a minute\./);
   assert.match(page.text, /<input id="threshold" name="thresholdSat"[^>]* value="2500"/);
   assert.match(page.text, /<title>Threshold saved - Lightning Address<\/title>/);
   assert.doesNotMatch((await world.get('/')).text, /Threshold saved/);
@@ -575,8 +911,8 @@ test('a threshold saved on the page is the one the transfer uses', async () => {
 
   // Once the transfer reports the new threshold, the page stops saying "within a minute".
   const later = await world.get('/?saved=1');
-  assert.match(later.text, /<p class="saved" role="status">Threshold saved\.<\/p>/);
-  assert.match(textOf(later.text), /On\. The balance is sent once it reaches 2,500 sat\./);
+  assert.doesNotMatch(later.text, /within a minute/);
+  assert.match(textOf(later.text), /The balance is sent once it reaches 2,500 sat\./);
 });
 
 test('the bounds of the page and of the transfer are the same', () => {

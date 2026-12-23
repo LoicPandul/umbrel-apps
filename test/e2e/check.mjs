@@ -546,7 +546,7 @@ assert.deepEqual(ownRefused.offer, { present: true, valid: true, hint: hintOf(ow
 assert.equal(ownRefused.lastTransfer, null);
 assert.match(
   request('host', 'http://' + dashboardEnvironment.BIND_ADDRESS + ':' + dashboardEnvironment.PORT + '/').text,
-  /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
+  /The offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./,
 );
 putOffer('lno1' + 'q'.repeat(120));
 const turnedDown = await waitForStatus('the false offer to be refused', (status) => status.state === 'invalid-offer');
@@ -612,13 +612,13 @@ const pageUrl = 'http://' + pageAddress + ':' + dashboardEnvironment.PORT;
 const page = request('host', pageUrl + '/');
 assert.equal(page.status, 200, JSON.stringify(page).slice(0, 300));
 assert.match(page.text, /<h1 translate="no">sats@pandul\.fr<\/h1>/);
-assert.match(page.text, /<span class="amount">0 sat<\/span> <span class="unit">spendable<\/span>/);
-assert.match(page.text, /None yet/);
+assert.match(page.text, /<span class="amount">0 sat<\/span> <span class="unit">in the node<\/span>/);
+assert.match(page.text, /Nothing sent yet/);
 assert.match(page.text, /phoenixd [0-9.]+[^<]* on testnet3/);
-assert.match(page.text, /No donations yet\./);
+assert.match(page.text, /No donations yet/);
 assert.ok(page.text.includes('<code>' + hint + '</code>'));
 assert.ok(!page.text.includes(offer));
-assert.doesNotMatch(page.text, /<script|The node did not answer|The node runs on/);
+assert.doesNotMatch(page.text, /<script|The node is not answering|did not load|The node runs on/);
 assert.match(page.csp, /^default-src 'none'; style-src 'self'/);
 assert.equal(request('host', pageUrl + '/style.css').status, 200);
 const insideAddress = networksOf(dashboardInspect)[privateNetwork].IPAddress;

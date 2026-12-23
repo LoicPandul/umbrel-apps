@@ -113,8 +113,11 @@ assert.deepEqual(state.payments, []);
 assert.equal(status().state, 'no-offer');
 let page = ask('/');
 assert.equal(page.status, 200);
-assert.match(textOf(page.text), /5,000 sat spendable/);
-assert.match(textOf(page.text), /Off: no offer file yet\. Nothing is sent until the offer of your wallet is in place\./);
+assert.match(textOf(page.text), /5,000 sat in the node/);
+assert.match(
+  textOf(page.text),
+  /The transfer is off There is no offer file yet\. Nothing is sent until the offer of your wallet is in place\./,
+);
 // The comment written to act in the page is there, as text.
 assert.ok(page.text.includes('&lt;script&gt;alert(1)&lt;/script&gt;&lt;img src=x onerror=alert(2)&gt;'));
 assert.doesNotMatch(page.text, /<script|<img/);
@@ -133,9 +136,11 @@ assert.deepEqual(report.offer, { present: true, valid: true, hint: HINT });
 assert.ok(report.lastTransfer.amountSat > 4900);
 assert.ok(report.lastTransfer.amountSat + report.lastTransfer.feeSat <= 5000);
 page = ask('/');
-assert.match(textOf(page.text), /0 sat spendable/);
-assert.match(textOf(page.text), new RegExp('Last transfer ' + report.lastTransfer.amountSat.toLocaleString('en-US') + ' sat '));
-assert.match(textOf(page.text), /On\. The balance is sent once it reaches 1,000 sat\./);
+assert.match(textOf(page.text), / 0 sat in the node/);
+// What left is the balance less the fee, as phoenixd lists it.
+const left = (5000 - report.lastTransfer.feeSat).toLocaleString('en-US');
+assert.match(textOf(page.text), new RegExp(' ' + left + ' sat sent in 30 days The balance is sent once it reaches 1,000 sat\\.'));
+assert.match(textOf(page.text), new RegExp(' ' + left + ' sat sent to your wallet, fee ' + report.lastTransfer.feeSat + ' sat '));
 step(
   'offer in place: one transfer of ' + report.lastTransfer.amountSat + ' sats, fee ' + report.lastTransfer.feeSat +
     ', sent with sendAll to the offer of the file; the page shows it',
@@ -184,7 +189,10 @@ for (let round = 0; round < 3; round += 1) receive(100);
 await sleep(30_000);
 assert.equal(node().payments.length, 4, 'more than one attempt in 30 s');
 assert.equal(status().state, 'retry-later');
-assert.match(textOf(ask('/').text), /The last transfer failed\. Next try after /);
+assert.match(
+  textOf(ask('/').text),
+  /The last transfer failed Next try (in \d+ min|within a minute)\. The balance stays in the node\./,
+);
 node({ action: 'outcome', payOutcome: 'sent' });
 await waitFor('the retry', async () => ({ done: node().payments.length === 5, reason: 'not retried' }), 60_000);
 const retriedAfter = Math.round((Date.now() - failedAt) / 1000);
@@ -208,7 +216,7 @@ await sleep(60_000);
 state = node();
 assert.equal(state.payments.length, 6, 'a second transfer was asked after the restart');
 assert.equal(status().state, 'payment-pending');
-assert.match(textOf(ask('/').text), /On\. A transfer is on its way\./);
+assert.match(textOf(ask('/').text), /A transfer is on its way The whole balance goes to your wallet\./);
 // The payment goes through at last: it is recorded, and what arrived since leaves in its turn.
 node({ action: 'settle', paid: true });
 node({ action: 'outcome', payOutcome: 'sent' });
@@ -228,8 +236,8 @@ for (const payment of state.payments) {
 const limited = state.asked.filter((line) => line.startsWith('limited '));
 assert.ok(limited.length > 10);
 assert.deepEqual(
-  [...new Set(limited.map((line) => line.replace(/\/payments\/incoming.*/, '/payments/incoming')))].sort(),
-  ['limited GET /getbalance', 'limited GET /getinfo', 'limited GET /payments/incoming'],
+  [...new Set(limited.map((line) => line.replace(/(\/payments\/(?:incoming|outgoing)).*/, '$1')))].sort(),
+  ['limited GET /getbalance', 'limited GET /getinfo', 'limited GET /payments/incoming', 'limited GET /payments/outgoing'],
 );
 // Another offer in the file changes the destination; nothing else can.
 putOffer(OTHER_OFFER);
@@ -266,7 +274,8 @@ step('logs: ' + logs.trim().split('\n').length + ' lines, no offer beyond its tw
 // What is sent to such an offer comes back less the fee, over the threshold
 // again: without a guard it would leave again at once, until the fees have
 // eaten the balance. The offer phoenixd gives out for the node is never paid.
-const sentence = /Off: the offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./;
+const sentence =
+  /The transfer is off The offer file holds an offer of the node itself, not the offer of your wallet\. Nothing is sent\./;
 putOffer(NODE_OFFER);
 await waitForStatus('the offer of the node to be refused', (current) => current.state === 'own-offer', 30_000);
 receive(5000);

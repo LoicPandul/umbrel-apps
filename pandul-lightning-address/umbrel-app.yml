@@ -13,7 +13,10 @@ releaseNotes: >-
   The page of the app is new, on phones and computers, light and dark. It opens on what came in since your last visit, and draws the balance as the donations it is made of. The transfers to your wallet are now listed with their fee. The app has an icon of its own.
 
 
-  Updates Tor, which publishes the zap receipts, to 0.4.9.14. The seed, the threshold, the offer and the donations are kept.
+  The limits on how many invoices can be asked for are fairer: a few busy addresses no longer hold back new donors.
+
+
+  Updates Tor, which publishes the zap receipts, to 0.4.9.14, and cloudflared, which runs the tunnel, to 2026.12.2. The seed, the threshold, the offer and the donations are kept.
 
 developer: Pandul
 website: https://pandul.fr

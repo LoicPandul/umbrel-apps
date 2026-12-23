@@ -79,6 +79,81 @@ test('a request refused by the shared budget does not cost the client a token', 
   assert.equal(limiter.check('b').allowed, true);
 });
 
+test('the reserve is for the clients not served within the last hour', () => {
+  const clock = fakeClock();
+  const limiter = new RateLimiter({
+    perClient: { capacity: 10, refillPerSecond: 0 },
+    global: { capacity: 5, refillPerSecond: 0.1 },
+    reserve: 2,
+    clock,
+  });
+  for (let i = 0; i < 3; i++) assert.equal(limiter.check('greedy').allowed, true);
+  // Two tokens are left, and not for a client that was just served: it waits
+  // for a third one, and keeps its own token.
+  assert.deepEqual(limiter.check('greedy'), { allowed: false, scope: 'global', retryAfter: 10 });
+  assert.equal(limiter.clients.get('greedy').tokens, 7);
+  assert.equal(limiter.check('payer 1').allowed, true);
+  assert.equal(limiter.check('payer 1').allowed, false);
+  assert.equal(limiter.check('payer 2').allowed, true);
+  // Empty is empty, for a new client too.
+  assert.deepEqual(limiter.check('payer 3'), { allowed: false, scope: 'global', retryAfter: 10 });
+  // What comes back goes to the reserve first.
+  clock.advance(20_000);
+  assert.equal(limiter.check('greedy').allowed, false);
+  assert.equal(limiter.check('payer 3').allowed, true);
+});
+
+test('an hour after it was last served, a client may use the reserve again', () => {
+  const clock = fakeClock();
+  const limiter = new RateLimiter({
+    perClient: { capacity: 10, refillPerSecond: 0 },
+    global: { capacity: 3, refillPerSecond: 0 },
+    reserve: 2,
+    clock,
+  });
+  assert.equal(limiter.check('a').allowed, true);
+  clock.advance(3_599_999);
+  // Being refused does not start the hour again.
+  assert.equal(limiter.check('a').allowed, false);
+  clock.advance(1);
+  assert.equal(limiter.check('a').allowed, true);
+  assert.equal(limiter.check('a').allowed, false);
+});
+
+test('a few hostile addresses do not shut the payers out, and the total stays the same', () => {
+  const settings = {
+    perClient: { capacity: 10, refillPerSecond: 3 / 60 },
+    global: { capacity: 60, refillPerSecond: 6 / 60 },
+  };
+  const sixHours = (hostile, reserve) => {
+    const clock = fakeClock();
+    const limiter = new RateLimiter({ ...settings, reserve, clock });
+    const count = { invoices: 0, payers: 0, served: 0 };
+    for (let second = 0; second < 6 * 3600; second += 5) {
+      clock.advance(5_000);
+      for (const key of hostile) if (limiter.check(key).allowed) count.invoices += 1;
+      if (second < 3600 || second % 300 !== 0) continue;
+      count.payers += 1;
+      if (!limiter.check(clientKey('203.0.113.' + count.payers)).allowed) continue;
+      count.served += 1;
+      count.invoices += 1;
+    }
+    assert.ok(count.invoices <= 60 + 6 * 60 * 6, count.invoices + ' invoices');
+    return count;
+  };
+  const v4 = (many) => Array.from({ length: many }, (unused, index) => clientKey('198.51.100.' + index));
+  const v6 = (many) => Array.from({ length: many }, (unused, index) => clientKey('2001:db8:0:' + (index << 8).toString(16) + '::1'));
+  for (const addresses of [v4, v6]) {
+    assert.equal(sixHours(addresses(3), 0).served, 0);
+    for (const many of [1, 3, 10]) {
+      const { payers, served } = sixHours(addresses(many), 20);
+      assert.equal(served, payers, many + ' addresses');
+    }
+    const { payers, served } = sixHours(addresses(50), 20);
+    assert.ok(served >= 0.9 * payers, served + ' of ' + payers);
+  }
+});
+
 test('the number of tracked clients is bounded, least recently used first out', () => {
   const clock = fakeClock();
   const limiter = new RateLimiter({

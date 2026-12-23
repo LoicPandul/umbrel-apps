@@ -82,6 +82,11 @@ services:
       INVOICE_RATE_PER_CLIENT_PER_MINUTE: 3
       INVOICE_RATE_GLOBAL_BURST: 60
       INVOICE_RATE_GLOBAL_PER_MINUTE: 6
+      # The last ones of that burst are kept for the clients that were not let
+      # through to an invoice within the last hour, so that a few addresses
+      # cannot use up everyone's. It is a part of the burst: the total does
+      # not change.
+      INVOICE_RATE_GLOBAL_RESERVE: 20
       # Nostr zaps (NIP-57). The key that signs the receipts is created at the
       # first start, in a directory no other container mounts. The receipts
       # go to these relays and to no other, whatever a zap request names.

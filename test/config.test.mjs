@@ -41,6 +41,7 @@ test('defaults', () => {
   assert.equal(config.metadataHash, sha256Hex(config.metadata));
   assert.deepEqual(config.invoiceRate.perClient, { capacity: 10, refillPerSecond: 0.1 });
   assert.deepEqual(config.invoiceRate.global, { capacity: 60, refillPerSecond: 1 });
+  assert.equal(config.invoiceRate.reserve, 0);
 });
 
 test('overrides', () => {
@@ -114,6 +115,14 @@ test('other values are validated', () => {
   assert.match(errorOf({ PORT: '70000' }), /PORT/);
   assert.match(errorOf({ LNURL_INVOICE_EXPIRY_SECONDS: '5' }), /LNURL_INVOICE_EXPIRY_SECONDS/);
   assert.match(errorOf({ INVOICE_RATE_PER_CLIENT_BURST: '0' }), /INVOICE_RATE_PER_CLIENT_BURST/);
+});
+
+test('the reserve of invoices is a part of the shared burst', () => {
+  const limits = { INVOICE_RATE_GLOBAL_BURST: '30' };
+  assert.equal(loadConfig({ ...base, ...limits, INVOICE_RATE_GLOBAL_RESERVE: '29' }).invoiceRate.reserve, 29);
+  // The whole burst: nobody could ask for a second invoice.
+  assert.match(errorOf({ ...limits, INVOICE_RATE_GLOBAL_RESERVE: '30' }), /INVOICE_RATE_GLOBAL_RESERVE must be below/);
+  assert.match(errorOf({ INVOICE_RATE_GLOBAL_RESERVE: '-1' }), /INVOICE_RATE_GLOBAL_RESERVE/);
 });
 
 test('who may connect, and where the server listens', () => {

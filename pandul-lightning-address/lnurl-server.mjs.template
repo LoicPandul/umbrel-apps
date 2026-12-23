@@ -363,28 +363,39 @@ export class TokenBucket {
     this.updatedAt = now;
   }
 
-  take(now) {
+  // Takes one token, unless that would leave fewer than `floor` of them.
+  take(now, floor = 0) {
     const elapsed = Math.max(0, now - this.updatedAt) / 1000;
     this.tokens = Math.min(this.capacity, this.tokens + elapsed * this.refillPerSecond);
     this.updatedAt = now;
-    if (this.tokens < 1) return false;
+    if (this.tokens < 1 + floor) return false;
     this.tokens -= 1;
     return true;
   }
 
-  // Seconds until one token is available again.
-  retryAfter() {
-    if (this.tokens >= 1) return 0;
-    return Math.ceil((1 - this.tokens) / this.refillPerSecond);
+  // Seconds until one token is available again above `floor`.
+  retryAfter(floor = 0) {
+    if (this.tokens >= 1 + floor) return 0;
+    return Math.ceil((1 + floor - this.tokens) / this.refillPerSecond);
   }
 }
+
+// How long a client that got something from the shared bucket stays out of
+// its reserve.
+const RESERVE_WINDOW_MS = 3_600_000;
 
 // One bucket per client key plus one bucket shared by everyone. A request
 // passes only if both have a token. The two can be taken apart, so that a
 // request is charged to the shared bucket only once it is known to be valid.
+//
+// The last `reserve` tokens of the shared bucket are for the clients it has
+// not served within the last hour: a few addresses that ask again and again
+// cannot shut everyone else out. The reserve is part of the bucket, so it
+// adds nothing to what the bucket lets through in all.
 export class RateLimiter {
-  constructor({ perClient, global, maxClients = 10_000, clock = Date.now }) {
+  constructor({ perClient, global, reserve = 0, maxClients = 10_000, clock = Date.now }) {
     this.perClient = perClient;
+    this.reserve = reserve;
     this.maxClients = maxClients;
     this.clock = clock;
     this.clients = new Map();
@@ -415,12 +426,16 @@ export class RateLimiter {
   // Takes a token from the shared bucket, for a client that already passed
   // checkClient.
   checkGlobal(key) {
-    if (!this.global.take(this.clock())) {
+    const now = this.clock();
+    const bucket = this.clients.get(key);
+    const servedLately = bucket?.servedAt !== undefined && now - bucket.servedAt < RESERVE_WINDOW_MS;
+    const floor = servedLately ? this.reserve : 0;
+    if (!this.global.take(now, floor)) {
       // Give the client token back: the refusal is not this client's doing.
-      const bucket = this.clients.get(key);
       if (bucket) bucket.tokens = Math.min(bucket.capacity, bucket.tokens + 1);
-      return { allowed: false, scope: 'global', retryAfter: this.global.retryAfter() };
+      return { allowed: false, scope: 'global', retryAfter: this.global.retryAfter(floor) };
     }
+    if (bucket) bucket.servedAt = now;
     return { allowed: true };
   }
 
@@ -719,6 +734,16 @@ export function loadConfig(env = process.env) {
     throw new ConfigError('NOSTR_PROXY is required with NOSTR_KEY_FILE');
   }
 
+  const invoiceRate = {
+    perClient: envRate(env, 'INVOICE_RATE_PER_CLIENT', { burst: 10, perMinute: 6 }),
+    global: envRate(env, 'INVOICE_RATE_GLOBAL', { burst: 60, perMinute: 60 }),
+    // The part of the shared burst kept for clients not served lately.
+    reserve: envInteger(env, 'INVOICE_RATE_GLOBAL_RESERVE', 0, { min: 0, max: 100_000 }),
+  };
+  if (invoiceRate.reserve >= invoiceRate.global.capacity) {
+    throw new ConfigError('INVOICE_RATE_GLOBAL_RESERVE must be below INVOICE_RATE_GLOBAL_BURST');
+  }
+
   const metadata = buildMetadata({ identifier, description });
   return {
     identifier,
@@ -758,10 +783,7 @@ export function loadConfig(env = process.env) {
     // trustworthy as the peers allowed to connect.
     clientIpHeader,
 
-    invoiceRate: {
-      perClient: envRate(env, 'INVOICE_RATE_PER_CLIENT', { burst: 10, perMinute: 6 }),
-      global: envRate(env, 'INVOICE_RATE_GLOBAL', { burst: 60, perMinute: 60 }),
-    },
+    invoiceRate,
     lookupRate: {
       perClient: envRate(env, 'LOOKUP_RATE_PER_CLIENT', { burst: 30, perMinute: 30 }),
       global: envRate(env, 'LOOKUP_RATE_GLOBAL', { burst: 300, perMinute: 300 }),

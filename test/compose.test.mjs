@@ -216,6 +216,10 @@ test('the invoices of a day of abuse stay small on the disk', { skip }, () => {
   // No client can take the whole budget alone.
   assert.ok(rate('PER_CLIENT_PER_MINUTE') < rate('GLOBAL_PER_MINUTE'));
   assert.ok(rate('PER_CLIENT_BURST') < rate('GLOBAL_BURST'));
+  // A part of the burst is kept for the payers when a few clients take the
+  // rest, and what is left holds more than one client may take at once.
+  assert.ok(rate('GLOBAL_RESERVE') > 0);
+  assert.ok(rate('GLOBAL_BURST') - rate('GLOBAL_RESERVE') > rate('PER_CLIENT_BURST'));
 });
 
 test('the containers that take requests have a memory ceiling', { skip }, () => {

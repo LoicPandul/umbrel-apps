@@ -458,6 +458,24 @@ test('the global budget caps all clients together', async () => {
   assert.equal(phoenixd.calls.length, 3);
 });
 
+test('a client that takes all it can leaves the reserve to the others', async () => {
+  const { base } = await start({
+    CLIENT_IP_HEADER: 'cf-connecting-ip',
+    INVOICE_RATE_GLOBAL_BURST: '4',
+    INVOICE_RATE_GLOBAL_PER_MINUTE: '1',
+    INVOICE_RATE_GLOBAL_RESERVE: '2',
+  });
+  const from = (address) =>
+    get(base + '/lnurlp/sats/callback?amount=1000', { headers: { 'cf-connecting-ip': address } });
+  const statuses = [];
+  for (let i = 0; i < 4; i++) statuses.push((await from('198.51.100.1')).status);
+  assert.deepEqual(statuses, [200, 200, 429, 429]);
+  assert.equal((await from('203.0.113.1')).status, 200);
+  assert.equal((await from('2001:db8::1')).status, 200);
+  assert.equal((await from('203.0.113.2')).status, 429);
+  assert.equal(phoenixd.calls.length, 4);
+});
+
 test('requests that cannot become an invoice leave the global budget alone', async () => {
   const { base } = await start({
     CLIENT_IP_HEADER: 'cf-connecting-ip',

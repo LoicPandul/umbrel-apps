@@ -9,7 +9,7 @@ services:
       PROXY_AUTH_ADD: "true"
 
   phoenixd:
-    image: acinq/phoenixd:0.9.3@sha256:f5cbe046104b430052438668b2383416fe1df3c1d808fea1eb76dc139144a32b
+    image: acinq/phoenixd:0.9.5@sha256:d82d7bfcfdad5e82a82bd7666e82e90594a5f38606dd4f0b59e550adf0c2b72f
     restart: on-failure
     stop_grace_period: 1m
     cap_drop:
@@ -25,7 +25,7 @@ services:
       - ${APP_SEED}
       # How much inbound liquidity is bought at a time and what it may cost,
       # written out so that a new version cannot change them unnoticed. They
-      # are the values phoenixd 0.9.3 picks by itself. Above the mining fee
+      # are the values phoenixd 0.9.5 picks by itself. Above the mining fee
       # cap, in sats, a payment that needs new liquidity is refused rather
       # than paid for.
       - --auto-liquidity
